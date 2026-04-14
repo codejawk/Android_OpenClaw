@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI Agent</string>
+    <string name="input_hint">Type a command…</string>
+    <string name="send_button">Send</string>
+    <string name="loading_model">Loading AI model…</string>
+    <string name="model_ready">Ready! What would you like to do?</string>
+    <string name="model_not_found">Model file not found. See README for setup instructions.</string>
+    <string name="error_prefix">Error: </string>
+    <string name="thinking">⏳ Thinking…</string>
+    <string name="done_prefix">✅ </string>
+</resources>

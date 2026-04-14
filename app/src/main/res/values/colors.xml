@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand colors -->
+    <color name="colorPrimary">#6200EE</color>
+    <color name="colorPrimaryDark">#3700B3</color>
+    <color name="colorAccent">#03DAC5</color>
+
+    <!-- Chat UI -->
+    <color name="userBubble">#6200EE</color>
+    <color name="userBubbleText">#FFFFFF</color>
+    <color name="assistantBubble">#FFFFFF</color>
+    <color name="assistantBubbleText">#212121</color>
+    <color name="roleLabelText">#9E9E9E</color>
+    <color name="chatBackground">#F2F2F7</color>
+
+    <!-- Input -->
+    <color name="inputBackground">#F5F5F5</color>
+    <color name="inputBorder">#E0E0E0</color>
+    <color name="inputHint">#BDBDBD</color>
+
+    <!-- Status -->
+    <color name="statusSuccess">#4CAF50</color>
+    <color name="statusError">#F44336</color>
+    <color name="statusLoading">#FF9800</color>
+</resources>

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  item_chat_message.xml — single chat bubble row.
+
+  The outer LinearLayout is the full-width row container.
+  msgContainer is a nested LinearLayout that holds the role label + bubble,
+  and is aligned left (assistant) or right (user) by ChatAdapter at bind time.
+-->
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp"
+    android:paddingStart="8dp"
+    android:paddingEnd="8dp">
+
+    <!-- Inner container — gravity set by ChatAdapter (START for agent, END for user) -->
+    <LinearLayout
+        android:id="@+id/msgContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:gravity="start">
+
+        <!-- Role label: "YOU" or "AGENT" -->
+        <TextView
+            android:id="@+id/tvRole"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:letterSpacing="0.1"
+            android:textColor="#9E9E9E"
+            android:paddingBottom="2dp"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp" />
+
+        <!-- Message bubble — background set programmatically in ChatAdapter -->
+        <TextView
+            android:id="@+id/tvContent"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:textSize="15sp"
+            android:lineSpacingMultiplier="1.35"
+            android:maxWidth="296dp"
+            android:elevation="1dp" />
+
+    </LinearLayout>
+
+</LinearLayout>
