@@ -84,7 +84,7 @@ class MainActivity : AppCompatActivity() {
             showAssistantMessage(
                 "⚠️ Model file not found.\n\n" +
                 "Please push the model to your device:\n\n" +
-                "adb push mobile-actions_q8_ekv1024.litertlm \\\n" +
+                "adb push gemma-4-E2B-it.litertlm \\\n" +
                 "  /sdcard/Android/data/com.example.aiagent/files/models/\n\n" +
                 "Then restart the app."
             )
@@ -108,6 +108,16 @@ class MainActivity : AppCompatActivity() {
 
             if (result.first) {
                 toolSet = AndroidToolSet(this@MainActivity)
+
+                // Warm up the KV-cache prefix in the background so the first
+                // real user command doesn't pay the cold-start prefill cost.
+                // warmupKvPrefix() calls resetConversation() which creates the
+                // Conversation with the system instruction and pre-populates
+                // the LiteRT-LM KV state for those tokens.
+                withContext(Dispatchers.IO) {
+                    liteRtEngine.warmupKvPrefix()
+                }
+
                 engineReady = true
                 updateLastMessage(
                     "✅ Ready! Ask me anything naturally:\n\n" +

@@ -1,5 +1,3 @@
+// DEAD CODE — safe to delete this file and the entire domains/ folder.
+// All actions now flow through: FastParser / ToolCallingEngine → ToolDispatcher → AndroidToolSet
 package com.example.aiagent.domains.contacts
-
-// ContactsDomain is superseded by the PromptNormalizer + ToolDispatcher pipeline.
-// The LLM extracts NAME and PHONE into ParsedIntent; AndroidToolSet.add_contact() executes.
-// File kept as a stub to avoid breaking any future references.
