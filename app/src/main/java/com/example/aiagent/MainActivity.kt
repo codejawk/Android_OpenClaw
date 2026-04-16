@@ -59,7 +59,7 @@ class MainActivity : AppCompatActivity() {
         setupInputHandlers()
 
         val permissionManager = PermissionManager(this)
-        if (!permissionManager.areBasicPermissionsGranted()) {
+        if (!permissionManager.areRecommendedPermissionsGranted()) {
             startActivity(Intent(this, PermissionOnboardingActivity::class.java))
         }
 

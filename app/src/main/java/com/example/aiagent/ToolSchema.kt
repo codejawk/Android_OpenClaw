@@ -8,10 +8,8 @@ import android.util.Log
  * ═══════════════════════════════════════════════════════════════════════
  *  WHY THIS EXISTS
  * ═══════════════════════════════════════════════════════════════════════
- * Previously the LLM was given a 350-token system prompt full of examples
- * to produce text templates like "SEARCH zepto milk".  Gemma 4 E2B has
- * native JSON tool-calling built in — we just need to give it the tool
- * signatures and it outputs:
+ * Gemma 4 E2B has native JSON tool-calling built in.  We give it compact
+ * tool signatures and it outputs:
  *
  *   {"tool":"search","args":{"app":"zepto","q":"milk"}}
  *
@@ -20,67 +18,119 @@ import android.util.Log
  * ═══════════════════════════════════════════════════════════════════════
  *  TOKEN BUDGET
  * ═══════════════════════════════════════════════════════════════════════
- * Old system prompt (with examples): ~350 tokens sent on every inference.
- * New system instruction (this file): ~110 tokens, loaded ONCE into the
- * KV-cache prefix via ConversationConfig.systemInstruction.  Subsequent
- * user messages pay ≈0 extra tokens for the system context because the
- * KV state is already populated.
- *
- * ═══════════════════════════════════════════════════════════════════════
- *  TOOL SIGNATURE FORMAT  (tool-DSL, most compact representation)
- * ═══════════════════════════════════════════════════════════════════════
- *  name(param:hint, param:hint, ...)
- *  Hints are short value examples so the model knows what to put there.
- *  Gemma 4 E2B is trained on tool-calling and infers usage from names alone;
- *  the hints just prevent hallucinated param names.
+ * The system instruction is loaded ONCE into the KV-cache prefix via
+ * ConversationConfig.systemInstruction.  Subsequent user messages pay
+ * ≈ 0 extra tokens for the system context.
  */
 object ToolSchema {
 
     private const val TAG = "ToolSchema"
 
     // ─────────────────────────────────────────────────────────────────────────
-    // System instruction — injected into ConversationConfig.systemInstruction
-    // so LiteRT-LM caches the KV prefix; user messages are then incremental.
+    // Tool signatures — ultra-compact DSL loaded into the KV-cache prefix once
     // ─────────────────────────────────────────────────────────────────────────
 
     private val TOOL_SIGNATURES =
+        // ── App / search / media ────────────────────────────────────────────
         "search(app,q) " +
         "open(app) " +
         "youtube(q) " +
+        // ── Communication ───────────────────────────────────────────────────
         "call(to) " +
-        "wa_msg(to,text) " +       // WhatsApp text message — renamed from msg to match wa_* family
+        "wa_msg(to,text) " +
         "wa_call(to) " +
         "wa_video(to) " +
         "sms(to,text) " +
         "email(to,sub,body) " +
-        "photo(face:front|back,mode:photo|portrait|panorama|night|pro) " +
-        "video(face:front|back,secs:10) " +
+        // ── Contacts ────────────────────────────────────────────────────────
+        "add_contact(name,phone) " +
+        "del_contact(name) " +
+        // ── Camera ──────────────────────────────────────────────────────────
+        // face and mode are REQUIRED — always include them with their default values
+        "photo(face:\"back\",mode:\"photo\") " +
+        "video(face:\"back\",secs:10) " +
+        // ── Alarms / flashlight ─────────────────────────────────────────────
         "alarm(hh:07,mm:00) " +
         "flash(on:true|false) " +
+        // ── Connectivity ────────────────────────────────────────────────────
         "wifi(on:true|false) " +
         "bt(on:true|false) " +
+        "airplane(on:true|false) " +
+        // ── System info ─────────────────────────────────────────────────────
         "battery() " +
+        "battery_detail() " +
         "device() " +
+        "storage() " +
         "settings() " +
-        "add_contact(name,phone) " +
-        "del_contact(name)"
+        // ── Display & sound ─────────────────────────────────────────────────
+        "volume(pct:0-100) " +
+        "mute() " +
+        "brightness(pct:0-100) " +
+        "auto_brightness(on:true|false) " +
+        "screen_timeout(secs:30) " +
+        "auto_rotate(on:true|false) " +
+        "dnd(on:true|false) " +
+        "screenshot() " +
+        // ── Battery management ───────────────────────────────────────────────
+        "battery_saver(on:true|false) " +
+        "close_bg_apps() " +
+        // ── Storage management ───────────────────────────────────────────────
+        "clear_cache() " +
+        "clear_app_cache(app) " +
+        "large_files(n:5) " +
+        "analyze_downloads() " +
+        "clean_downloads() " +
+        "delete_old_downloads() " +
+        // ── App management ───────────────────────────────────────────────────
+        "force_stop(app) " +
+        "uninstall(app) " +
+        "app_info(app) " +
+        "data_usage() " +
+        "list_apps() " +
+        // ── Open-ended UI automation ─────────────────────────────────────────
+        "ui_steps(steps) " +
+        "nav_settings(target)"
 
     /**
-     * Ultra-compact system instruction (~120 tokens).
-     * Rules are minimal — the model already knows JSON tool calling.
-     * No examples needed; the tool signatures are self-documenting.
+     * Ultra-compact system instruction (~180 tokens), loaded once into KV-cache.
      *
-     * KEY ADDITIONS vs original:
-     *  • "No markdown. No arrays." — prevents ```json fences and [...] wrapping
-     *  • "Compact, one line per call." — prevents pretty-printed multi-line JSON
-     *  Both of these caused the parser to miss valid tool calls in early testing.
+     * Rules:
+     *  - Output ONLY raw JSON tool calls, no prose, no markdown, no arrays.
+     *  - Each tool call on its own line: {"tool":"NAME","args":{PARAMS}}
+     *  - Multi-step: one JSON object per line, in order.
+     *  - Default camera face=back.
+     *  - PHOTO/VIDEO open camera — never prepend open(camera).
+     *  - Strip network names (jio airtel vodafone vi bsnl) from contact names.
      */
     val SYSTEM_INSTRUCTION = buildString {
         append("Android phone controller. Output ONLY raw JSON tool calls. No prose. No markdown. No arrays.\n")
         append("Each tool call on its own line, compact: {\"tool\":\"NAME\",\"args\":{PARAMS}}\n")
         append("Multi-step: one JSON object per line, in order.\n")
+        append("Infer the user's practical goal from natural language; do not choose unrelated tools.\n")
         append("Strip network names (jio airtel vodafone vi bsnl) from contact names.\n")
-        append("Default camera face=back. PHOTO/VIDEO open camera — never prepend open(camera).\n")
+        append("TOOL MEANINGS:\n")
+        append("  mute=silence media/ring volume. dnd=avoid interruptions/notifications/calls.\n")
+        append("  close_bg_apps=only when user asks close/kill/clear recent/background apps or free RAM; not for meetings.\n")
+        append("  battery_saver=power saving/low battery/save battery. brightness dims screen.\n")
+        append("  clear_app_cache(app)=clear cache for one named app; do not open that app.\n")
+        append("  analyze_downloads=report files/duplicates/old downloads; never deletes.\n")
+        append("SITUATION INFERENCE:\n")
+        append("  meeting/class/cinema/focus/do not disturb/busy → dnd(on=true) and mute().\n")
+        append("  save battery/low battery/optimize battery → close_bg_apps(), battery_saver(on=true), brightness(pct=30).\n")
+        append("  night/sleep → mute(), dnd(on=true), brightness(pct=20), screen_timeout(secs=30).\n")
+        // Camera rules — critical: face must always be output, open(camera) never emitted
+        append("CAMERA RULES:\n")
+        append("  1. photo and video ALWAYS include face arg. Default face=back.\n")
+        append("  2. front/selfie/front camera/self → face=\"front\"\n")
+        append("  3. back/rear/back camera → face=\"back\"\n")
+        append("  4. NEVER call open(camera) before photo or video. They open camera by themselves.\n")
+        append("EXAMPLES:\n")
+        append("  'take selfie' → {\"tool\":\"photo\",\"args\":{\"face\":\"front\",\"mode\":\"photo\"}}\n")
+        append("  'take photo from front camera' → {\"tool\":\"photo\",\"args\":{\"face\":\"front\",\"mode\":\"photo\"}}\n")
+        append("  'take a photo' → {\"tool\":\"photo\",\"args\":{\"face\":\"back\",\"mode\":\"photo\"}}\n")
+        append("  'record 10 sec video' → {\"tool\":\"video\",\"args\":{\"face\":\"back\",\"secs\":10}}\n")
+        append("For check/analyze/scan downloads use analyze_downloads. Never use delete_old_downloads unless user explicitly says delete.\n")
+        append("For volume/brightness use integer 0-100. For on/off flags use true/false strings.\n")
         append("TOOLS: ")
         append(TOOL_SIGNATURES)
     }
@@ -90,26 +140,64 @@ object ToolSchema {
     // ─────────────────────────────────────────────────────────────────────────
 
     private val TOOL_TO_INTENT = mapOf(
-        "search"      to "app_search",
-        "open"        to "open_app",
-        "youtube"     to "youtube_search",
-        "call"        to "make_call",
-        "wa_msg"      to "send_whatsapp",
-        "wa_call"     to "whatsapp_call",
-        "wa_video"    to "whatsapp_video_call",
-        "sms"         to "send_sms",
-        "email"       to "send_email",
-        "photo"       to "take_photo",
-        "video"       to "record_video",
-        "alarm"       to "set_alarm",
-        "flash"       to "flashlight",
-        "wifi"        to "toggle_wifi",
-        "bt"          to "toggle_bluetooth",
-        "battery"     to "info",
-        "device"      to "info",
-        "settings"    to "open_settings",
-        "add_contact" to "add_contact",
-        "del_contact" to "delete_contact",
+        // App / search
+        "search"           to "app_search",
+        "open"             to "open_app",
+        "youtube"          to "youtube_search",
+        // Communication
+        "call"             to "make_call",
+        "wa_msg"           to "send_whatsapp",
+        "wa_call"          to "whatsapp_call",
+        "wa_video"         to "whatsapp_video_call",
+        "sms"              to "send_sms",
+        "email"            to "send_email",
+        // Contacts
+        "add_contact"      to "add_contact",
+        "del_contact"      to "delete_contact",
+        // Camera
+        "photo"            to "take_photo",
+        "video"            to "record_video",
+        // Alarm / flash
+        "alarm"            to "set_alarm",
+        "flash"            to "flashlight",
+        // Connectivity
+        "wifi"             to "toggle_wifi",
+        "bt"               to "toggle_bluetooth",
+        "airplane"         to "toggle_airplane_mode",
+        // System info
+        "battery"          to "info",
+        "battery_detail"   to "battery_detail",
+        "device"           to "info",
+        "storage"          to "info",
+        "settings"         to "open_settings",
+        // Display & sound
+        "volume"           to "set_volume",
+        "mute"             to "mute_volume",
+        "brightness"       to "set_brightness",
+        "auto_brightness"  to "set_auto_brightness",
+        "screen_timeout"   to "set_screen_timeout",
+        "auto_rotate"      to "set_auto_rotate",
+        "dnd"              to "toggle_dnd",
+        "screenshot"       to "take_screenshot",
+        // Battery management
+        "battery_saver"    to "toggle_battery_saver",
+        "close_bg_apps"    to "close_bg_apps",
+        // Storage management
+        "clear_cache"      to "clear_all_cache",
+        "clear_app_cache"  to "clear_app_cache",
+        "large_files"      to "find_large_files",
+        "analyze_downloads" to "analyze_downloads",
+        "clean_downloads"  to "smart_clean_downloads",
+        "delete_old_downloads" to "delete_old_downloads",
+        // App management
+        "force_stop"       to "force_stop_app",
+        "uninstall"        to "uninstall_app",
+        "app_info"         to "get_app_info",
+        "data_usage"       to "get_data_usage",
+        "list_apps"        to "list_installed_apps",
+        // Open-ended UI
+        "ui_steps"         to "execute_ui_steps",
+        "nav_settings"     to "navigate_settings",
     )
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -117,20 +205,24 @@ object ToolSchema {
     // ─────────────────────────────────────────────────────────────────────────
 
     private val ARG_REMAP = mapOf(
-        "app"   to "APP",
-        "q"     to "QUERY",
-        "to"    to "TO",
-        "text"  to "MSG",
-        "sub"   to "SUBJECT",
-        "body"  to "BODY",
-        "face"  to "CAMERA",
-        "mode"  to "MODE",
-        "secs"  to "DURATION",
-        "hh"    to "HH",
-        "mm"    to "MM",
-        "on"    to "STATE",
-        "name"  to "NAME",
-        "phone" to "PHONE",
+        "app"    to "APP",
+        "q"      to "QUERY",
+        "to"     to "TO",
+        "text"   to "MSG",
+        "sub"    to "SUBJECT",
+        "body"   to "BODY",
+        "face"   to "CAMERA",
+        "mode"   to "MODE",
+        "secs"   to "DURATION",
+        "hh"     to "HH",
+        "mm"     to "MM",
+        "on"     to "STATE",
+        "name"   to "NAME",
+        "phone"  to "PHONE",
+        "pct"    to "LEVEL",
+        "n"      to "N",
+        "steps"  to "STEPS",
+        "target" to "TARGET",
     )
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -148,20 +240,15 @@ object ToolSchema {
      *  ✓ Markdown code fences:  ```json\n{...}\n```
      *  ✓ Wrapped in array:      [{...}, {...}]
      *  ✓ Multiple objects:      {...}\n{...}
-     *
-     * Strategy: strip fences → scan character-by-character counting brace depth
-     * to extract each complete {...} block → parse each block independently.
-     * This is format-agnostic and never fails on whitespace / newlines.
      */
     fun parseAllToolCalls(raw: String): List<ParsedIntent> {
-        // Step 1: strip markdown code fences (```json, ```)
+        // Step 1: strip markdown code fences
         val cleaned = raw
             .replace(Regex("""```\w*\s*"""), "")
             .replace("```", "")
             .trim()
 
-        // Step 2: extract all {...} blocks by brace-depth counting.
-        // Works on both compact and pretty-printed JSON, and ignores prose / array brackets.
+        // Step 2: extract all {...} blocks by brace-depth counting
         val blocks = extractJsonBlocks(cleaned)
         Log.d(TAG, "Found ${blocks.size} JSON block(s) in LLM output")
 
@@ -178,8 +265,7 @@ object ToolSchema {
 
     /**
      * Scans [text] and returns every complete `{...}` block that contains a "tool" key.
-     * Uses explicit brace-depth tracking so it handles nested objects (e.g. "args":{...})
-     * and multi-line pretty-printed JSON equally well.
+     * Uses explicit brace-depth tracking so it handles nested objects and multi-line JSON.
      */
     private fun extractJsonBlocks(text: String): List<String> {
         val results = mutableListOf<String>()
@@ -199,7 +285,6 @@ object ToolSchema {
                 }
                 if (end >= 0) {
                     val block = text.substring(i, end + 1)
-                    // Only keep blocks that look like tool calls
                     if (block.contains("\"tool\"")) results.add(block)
                     i = end + 1
                 } else {
@@ -213,11 +298,7 @@ object ToolSchema {
     }
 
     /**
-     * Parses a single JSON tool-call line into a [ParsedIntent].
-     * Uses lightweight manual parsing (no library) to keep the APK lean.
-     *
-     * Input:  {"tool":"search","args":{"app":"zepto","q":"milk"}}
-     * Output: ParsedIntent("app_search", {APP:zepto, QUERY:milk})
+     * Parses a single JSON tool-call block into a [ParsedIntent].
      */
     fun parseToolCall(json: String): ParsedIntent? {
         val toolName = extractString(json, "tool") ?: return null
@@ -235,9 +316,10 @@ object ToolSchema {
 
         // ── Tool-specific param fixups ─────────────────────────────────────
 
-        // battery / device → need TYPE param for the "info" intent branch
+        // battery / device / storage → need TYPE param for the "info" intent branch
         if (toolName == "battery") params["TYPE"] = "BATTERY"
         if (toolName == "device")  params["TYPE"] = "DEVICE"
+        if (toolName == "storage") params["TYPE"] = "STORAGE"
 
         // alarm → ToolDispatcher expects TIME="HH:MM"; merge hh + mm
         if (intent == "set_alarm") {
@@ -246,12 +328,33 @@ object ToolSchema {
             params["TIME"] = "${hh.padStart(2, '0')}:${mm.padStart(2, '0')}"
         }
 
-        // wifi/bt/flash → STATE values: true→on, false→off
-        if (intent in setOf("toggle_wifi", "toggle_bluetooth", "flashlight")) {
+        // wifi/bt/flash/airplane/dnd/battery_saver/auto_brightness/auto_rotate
+        // STATE values: true→on, false→off
+        val boolIntents = setOf(
+            "toggle_wifi", "toggle_bluetooth", "flashlight",
+            "toggle_airplane_mode", "toggle_dnd", "toggle_battery_saver",
+            "set_auto_brightness", "set_auto_rotate"
+        )
+        if (intent in boolIntents) {
+            if (params["STATE"].isNullOrBlank()) {
+                val looseState = rawArgs["on"]
+                    ?: rawArgs["state"]
+                    ?: rawArgs["enabled"]
+                    ?: rawArgs["true"]
+                if (looseState != null) params["STATE"] = looseState
+            }
             params["STATE"]?.let { v ->
                 params["STATE"] = if (v.equals("true", ignoreCase = true) ||
                                        v.equals("on",   ignoreCase = true)) "on" else "off"
             }
+        }
+
+        // volume/brightness/screen_timeout — LEVEL param from pct/secs
+        if (intent in setOf("set_volume", "set_brightness")) {
+            params["LEVEL"] = params["LEVEL"] ?: params["PCT"] ?: "50"
+        }
+        if (intent == "set_screen_timeout") {
+            params["SECS"] = params["SECS"] ?: params["LEVEL"] ?: "30"
         }
 
         Log.d(TAG, "Parsed: $toolName → $intent  params=$params")
@@ -259,7 +362,7 @@ object ToolSchema {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Minimal JSON helpers — no Gson/Moshi dependency needed for this structure
+    // Minimal JSON helpers
     // ─────────────────────────────────────────────────────────────────────────
 
     /** Extract the string value for [key] from a flat JSON object. */
@@ -290,13 +393,27 @@ object ToolSchema {
 
     /**
      * Parse all "key":"value" pairs from a simple JSON object.
-     * Handles string values only — sufficient for our tool-call args.
+     * Also handles numeric values (no quotes) for volume/brightness/timeout.
      */
     private fun parseStringPairs(json: String): Map<String, String> {
         val result  = mutableMapOf<String, String>()
-        val pattern = Regex(""""(\w+)"\s*:\s*"([^"]*)"""")
-        pattern.findAll(json).forEach { m ->
+        // String values: "key":"value"
+        val strPat = Regex(""""(\w+)"\s*:\s*"([^"]*)"""")
+        strPat.findAll(json).forEach { m ->
             result[m.groupValues[1]] = m.groupValues[2]
+        }
+        // Numeric values: "key":123  or  "key":true/false  (only if not already set)
+        val numPat = Regex(""""(\w+)"\s*:\s*([0-9]+|true|false)""")
+        numPat.findAll(json).forEach { m ->
+            val k = m.groupValues[1]
+            if (!result.containsKey(k)) result[k] = m.groupValues[2]
+        }
+        // Tolerate malformed model output like {true:false}; use the value later
+        // as a boolean STATE fallback for tools such as battery_saver.
+        val looseBoolPat = Regex("""\b(\w+)\s*:\s*(true|false)\b""")
+        looseBoolPat.findAll(json).forEach { m ->
+            val k = m.groupValues[1]
+            if (!result.containsKey(k)) result[k] = m.groupValues[2]
         }
         return result
     }

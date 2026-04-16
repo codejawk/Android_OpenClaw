@@ -3,10 +3,7 @@ package com.example.aiagent
 import android.util.Log
 import com.example.aiagent.tools.AndroidToolSet
 import com.google.ai.edge.litertlm.Conversation
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /**
  * ToolDispatcher — orchestrates the full agent pipeline.
@@ -16,29 +13,18 @@ import kotlinx.coroutines.launch
  * ═══════════════════════════════════════════════════════════════════════════
  *
  *  Phase 0 — FastParser           [ 0 ms ]   zero-LLM path
- *  ──────────────────────────────────────────────────────────────────────────
  *  Handles ~65-70% of real-world commands instantly with deterministic regex.
- *  If FastParser returns a result → skip LLM entirely, execute immediately.
- *  Only misses: multi-step commands ("call X AND message Y"), ambiguous phrasings.
  *
  *  Phase 1 — QuickLaunch          [ ~0 ms added latency ]   parallel pre-launch
- *  ──────────────────────────────────────────────────────────────────────────
  *  If a known app is mentioned, opens it in a background coroutine BEFORE
- *  waiting for the LLM.  The app is already loading while Gemma thinks.
- *  Time saved: full LLM inference time (~1.5 s) from user-perceived latency.
+ *  waiting for the LLM.
  *
  *  Phase 2 — ToolCallingEngine    [ ~1-2 s ]   Gemma 4 E2B JSON tool calling
- *  ──────────────────────────────────────────────────────────────────────────
- *  NEW: sends only the raw user command (~5-15 tokens) to the LLM.
- *  The system instruction (tool definitions) is already in the KV-cache
- *  prefix — the model never re-reads those 110 tokens.
- *  Output: {"tool":"search","args":{"app":"zepto","q":"milk"}}
- *  Fallback chain: JSON → template (SEARCH/CALL/…) → legacy (INTENT: |…)
+ *  Sends only the raw user command (~5-15 tokens); system instruction is
+ *  already in the KV-cache prefix.
  *
  *  Phase 3 — Sequential execution
- *  ──────────────────────────────────────────────────────────────────────────
  *  Each ParsedIntent is dispatched to the matching AndroidToolSet method.
- *  Smart deduplication: skips redundant app-opens already handled by Phase 1.
  *
  * ═══════════════════════════════════════════════════════════════════════════
  *  EXTENDING
@@ -65,38 +51,27 @@ class ToolDispatcher(
         // ══════════════════════════════════════════════════════════════════════
         // PHASE 0 — FastParser: zero-LLM instant path
         // ══════════════════════════════════════════════════════════════════════
-        // FastParser handles clear, single-step commands deterministically.
-        // If it matches → skip LLM entirely → execute immediately → return.
-        // This saves ~1.5 s for the majority of commands.
         val fastResult = FastParser.tryParse(userInput)
         if (fastResult != null) {
             Log.d(TAG, "FastParser hit — skipping LLM. Intents: ${fastResult.map { it.intent }}")
             return executeAll(fastResult, prelaunchedApp = null, userInput = userInput)
         }
 
-        // ══════════════════════════════════════════════════════════════════════
-        // PHASE 1 — QuickLaunch: parallel app pre-open
-        // ══════════════════════════════════════════════════════════════════════
-        // Detect a known app name (0 ms) and open it in a separate coroutine
-        // so the app is already loading while the LLM (Phase 2) is thinking.
-        val prelaunchedApp = QuickLaunch.detectApp(userInput)
-        if (prelaunchedApp != null) {
-            Log.d(TAG, "QuickLaunch: pre-opening '$prelaunchedApp' in background")
-            CoroutineScope(Dispatchers.IO).launch {
-                toolSet.open_app(prelaunchedApp)
-            }
-        }
+        // App pre-launch is intentionally disabled. Some commands mention an app
+        // because they need Android Settings for that app, for example
+        // "clean Instagram cache"; opening the app first sends the workflow to
+        // the wrong place. Wait for the selected tool, then perform only that.
+        val prelaunchedApp: String? = null
 
         // ══════════════════════════════════════════════════════════════════════
         // PHASE 2 — ToolCallingEngine: Gemma 4 E2B native JSON tool calling
         // ══════════════════════════════════════════════════════════════════════
-        // We pass ONLY the user command text; the system instruction (tool defs)
-        // is already in the conversation's KV-cache prefix — ~0 extra tokens.
         val intents = ToolCallingEngine(conversation).selectTools(userInput)
 
         if (intents.isEmpty()) {
             return "I couldn't understand that.\n" +
-                   "Try: \"search milk on zepto\", \"send whatsapp mom hello\", \"set alarm 7:30\""
+                   "Try: \"search milk on zepto\", \"send whatsapp mom hello\", " +
+                   "\"set alarm 7:30\", \"show battery detail\", \"clean my downloads\""
         }
 
         Log.d(TAG, "Executing ${intents.size} step(s): ${intents.map { it.intent }}")
@@ -122,16 +97,20 @@ class ToolDispatcher(
             if (intents.size > 1) Log.d(TAG, "Step ${index + 1}/${intents.size}: ${intent.intent}")
 
             // ── Deduplication: skip redundant camera open ─────────────────────
-            // PHOTO/VIDEO steps open the camera themselves; an explicit "open camera"
-            // step from the model is therefore redundant and would double-open it.
+            val isOpenApp = intent.intent in listOf("open_app", "open")
+            val requestedApp = intent.get("APP").lowercase()
             val isCameraOpen = intent.intent in listOf("open_app", "open") &&
-                intent.get("APP").lowercase().let { it.contains("camera") || it == "cam" }
+                requestedApp.let { it.contains("camera") || it == "cam" || it.isBlank() }
             val hasCameraAction = intents.any {
                 it.intent in listOf("take_photo", "photo", "picture", "selfie",
                                     "record_video", "video", "record")
             }
             if (isCameraOpen && hasCameraAction) {
                 Log.d(TAG, "Skipping redundant 'open camera' — handled by PHOTO/VIDEO step")
+                return@forEachIndexed
+            }
+            if (isOpenApp && requestedApp.isBlank()) {
+                Log.d(TAG, "Skipping empty open_app emitted by model")
                 return@forEachIndexed
             }
 
@@ -148,7 +127,7 @@ class ToolDispatcher(
                 return@forEachIndexed
             }
 
-            results.add(executeIntent(intent))
+            results.add(executeIntent(normalizeCameraIntent(intent, userInput), userInput))
 
             if (index < intents.lastIndex) delay(1500)
         }
@@ -161,7 +140,7 @@ class ToolDispatcher(
     // Every intent that ToolCallingEngine or FastParser can produce must have an entry here.
     // ─────────────────────────────────────────────────────────────────────────
 
-    private fun executeIntent(intent: ParsedIntent): String {
+    private fun executeIntent(intent: ParsedIntent, userInput: String): String {
         Log.d(TAG, "Execute: ${intent.intent}  params=${intent.params}")
 
         return when (intent.intent) {
@@ -238,9 +217,23 @@ class ToolDispatcher(
 
             "info" -> when (intent.get("TYPE").uppercase()) {
                 "BATTERY" -> toolSet.get_battery_level()
-                "STORAGE" -> toolSet.open_storage_settings()
+                "STORAGE" -> toolSet.get_storage_stats()
                 else      -> toolSet.get_device_info()
             }
+
+            // ── Battery — detailed report ─────────────────────────────────────
+            "battery_detail" ->
+                toolSet.get_battery_detail()
+
+            // ── Battery management ────────────────────────────────────────────
+            "toggle_battery_saver" -> {
+                val on = intent.get("STATE").ifBlank { inferToggleState(userInput) }
+                    .let { it == "on" || it == "true" || it == "enable" }
+                toolSet.toggle_battery_saver(on)
+            }
+
+            "close_bg_apps", "close_background_apps" ->
+                toolSet.close_background_apps()
 
             // ── Connectivity & settings ───────────────────────────────────────
             "toggle_wifi" ->
@@ -249,8 +242,104 @@ class ToolDispatcher(
             "toggle_bluetooth" ->
                 toolSet.toggle_bluetooth(intent.get("STATE").ifEmpty { "on" })
 
+            "toggle_airplane_mode" -> {
+                val on = intent.get("STATE").let { it == "on" || it == "true" }
+                toolSet.toggle_airplane_mode(on)
+            }
+
             "open_settings" ->
                 toolSet.open_settings()
+
+            // ── Display & sound ───────────────────────────────────────────────
+            "set_volume" -> {
+                val level = intent.get("LEVEL").toIntOrNull()
+                    ?: intent.get("PCT").toIntOrNull()
+                    ?: 50
+                toolSet.set_volume(level)
+            }
+
+            "mute_volume", "mute" ->
+                toolSet.mute_volume()
+
+            "set_brightness" -> {
+                val level = intent.get("LEVEL").toIntOrNull()
+                    ?: intent.get("PCT").toIntOrNull()
+                    ?: 50
+                toolSet.set_brightness(level)
+            }
+
+            "set_auto_brightness" -> {
+                val on = intent.get("STATE").let { it == "on" || it == "true" }
+                toolSet.set_auto_brightness(on)
+            }
+
+            "set_screen_timeout" -> {
+                val secs = intent.get("SECS").toIntOrNull()
+                    ?: intent.get("LEVEL").toIntOrNull()
+                    ?: intent.get("SECONDS").toIntOrNull()
+                    ?: 30
+                toolSet.set_screen_timeout(secs)
+            }
+
+            "set_auto_rotate" -> {
+                val on = intent.get("STATE").let { it == "on" || it == "true" }
+                toolSet.set_auto_rotate(on)
+            }
+
+            "toggle_dnd" -> {
+                val on = intent.get("STATE").let { it == "on" || it == "true" }
+                toolSet.toggle_dnd(on)
+            }
+
+            "take_screenshot", "screenshot" ->
+                toolSet.take_screenshot()
+
+            // ── Storage management ────────────────────────────────────────────
+            "get_storage_stats", "storage_stats" ->
+                toolSet.get_storage_stats()
+
+            "clear_all_cache", "clear_cache" ->
+                intent.get("APP").ifBlank { intent.get("TARGET") }.let { app ->
+                    if (app.isBlank()) toolSet.clear_all_cache()
+                    else toolSet.clear_app_cache(app)
+                }
+
+            "clear_app_cache" ->
+                toolSet.clear_app_cache(intent.get("APP"))
+
+            "find_large_files", "large_files" -> {
+                val n = intent.get("N").toIntOrNull() ?: 5
+                toolSet.find_large_files(n)
+            }
+
+            "analyze_downloads", "smart_clean_downloads", "clean_downloads" ->
+                toolSet.smart_clean_downloads()
+
+            "delete_old_downloads" ->
+                toolSet.delete_old_downloads()
+
+            // ── App management ────────────────────────────────────────────────
+            "force_stop_app", "force_stop" ->
+                toolSet.force_stop_app(intent.get("APP"))
+
+            "uninstall_app", "uninstall" ->
+                toolSet.uninstall_app(intent.get("APP"))
+
+            "get_app_info", "app_info" ->
+                toolSet.get_app_info(intent.get("APP"))
+
+            "get_data_usage", "data_usage" ->
+                toolSet.get_data_usage()
+
+            "list_installed_apps", "list_apps" ->
+                toolSet.list_installed_apps()
+
+            // ── Open-ended UI automation ──────────────────────────────────────
+            "execute_ui_steps", "ui_steps", "ui_action" ->
+                toolSet.execute_ui_steps(intent.get("STEPS"))
+
+            "navigate_settings", "nav_settings" ->
+                toolSet.navigate_settings(intent.get("TARGET"))
 
             // ── Unknown / fallback ────────────────────────────────────────────
             "unknown" -> {
@@ -258,13 +347,52 @@ class ToolDispatcher(
                 Log.w(TAG, "Unknown intent for: \"$input\"")
                 "I'm not sure how to handle: \"$input\"\n" +
                 "Try: \"search zepto milk\", \"call ahmed\", \"send whatsapp mom hello\", " +
-                "\"add contact John 9876543210\", \"set alarm 07:30\""
+                "\"show battery detail\", \"clean my downloads\", \"set volume 50\""
             }
 
             else -> {
                 Log.w(TAG, "Unrecognised intent: '${intent.intent}'")
                 "I don't know how to perform '${intent.intent}' yet."
             }
+        }
+    }
+
+    private fun normalizeCameraIntent(intent: ParsedIntent, userInput: String): ParsedIntent {
+        val isPhoto = intent.intent in listOf("take_photo", "photo", "picture", "selfie")
+        val isVideo = intent.intent in listOf("record_video", "video", "record")
+        if (!isPhoto && !isVideo) return intent
+
+        val params = intent.params.toMutableMap()
+        if (intent.get("CAMERA").isBlank()) {
+            params["CAMERA"] = inferCameraFacing(userInput)
+        }
+        if (isPhoto && intent.get("MODE").isBlank()) {
+            params["MODE"] = "photo"
+        }
+        if (isPhoto && intent.get("DELAY").isBlank()) {
+            params["DELAY"] = "0"
+        }
+        if (isVideo && intent.get("DURATION").isBlank()) {
+            params["DURATION"] = "10"
+        }
+        return intent.copy(params = params)
+    }
+
+    private fun inferCameraFacing(userInput: String): String {
+        val t = userInput.lowercase()
+        return when {
+            t.contains("front") || t.contains("selfie") || t.contains(" me") || t.contains(" my ") -> "front"
+            t.contains("back") || t.contains("rear") -> "back"
+            else -> "back"
+        }
+    }
+
+    private fun inferToggleState(userInput: String): String {
+        val t = userInput.lowercase()
+        return if (t.contains("off") || t.contains("disable") || t.contains("turn down")) {
+            "off"
+        } else {
+            "on"
         }
     }
 

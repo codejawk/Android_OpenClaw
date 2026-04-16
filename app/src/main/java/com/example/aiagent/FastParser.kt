@@ -62,6 +62,16 @@ object FastParser {
         """^(?:(?:what's|show|get)\s+(?:my\s+)?battery\s+(?:level|percentage|pct|status)|battery\s+(?:level|percentage|pct|status))$"""
     )
 
+    // Downloads analysis — report only, never delete
+    private val ANALYZE_DOWNLOADS = Regex(
+        """^(?:(?:check|analy[sz]e|scan|inspect|review|show|get)\s+(?:and\s+analy[sz]e\s+)?(?:my\s+)?downloads?(?:\s+folder)?|(?:downloads?)(?:\s+folder)?\s+(?:analysis|report|scan|status))$"""
+    )
+
+    // Battery saver / power saving — "turn off battery saver", "enable power saving"
+    private val BATTERY_SAVER = Regex(
+        """^(?:(?:turn|switch|set)\s+(on|off|enable|disable)\s+(?:battery\s+saver|power\s+saving(?:\s+mode)?|power\s+save(?:\s+mode)?|low\s+power\s+mode)|(?:turn|switch|set)\s+(?:battery\s+saver|power\s+saving(?:\s+mode)?|power\s+save(?:\s+mode)?|low\s+power\s+mode)\s+(on|off|enable|disable))$"""
+    )
+
     // Settings Toggle — "turn on wifi", "disable bluetooth"
     private val SETTINGS_TOGGLE = Regex(
         """^(?:(?:turn|switch|set)\s+(on|off|enable|disable)\s+(wifi|bluetooth)|(?:turn|switch|set)\s+(wifi|bluetooth)\s+(on|off|enable|disable))$"""
@@ -114,38 +124,26 @@ object FastParser {
         val raw = input.trim()
         val t   = raw.lowercase()
 
+        // Camera commands often arrive as "open camera and take a photo from front camera".
+        // Treat the camera-open part as redundant and execute the actual capture directly.
+        if (looksLikePhotoCommand(t) && !looksLikeShareOrSendCommand(t)) {
+            return parsePhotoCommand(t)
+        }
+        if (looksLikeVideoCommand(t) && !looksLikeShareOrSendCommand(t)) {
+            return parseVideoCommand(t)
+        }
+
         // Multi-step or complex commands containing "and" or "then" always go to LLM
         if (t.contains(" and ") || t.contains(" then ")) return null
 
         // ── Take photo ────────────────────────────────────────────────────────
         if (TAKE_PHOTO.containsMatchIn(t)) {
-            val facing = when {
-                t.contains("front") || t.contains("selfie") -> "front"
-                t.contains("back")                          -> "back"
-                // "take a picture of me" → likely selfie; "take a picture" alone → back
-                t.contains(" me") || t.contains(" my ")     -> "front"
-                else                                        -> "back"
-            }
-            val mode = when {
-                t.contains("portrait") -> "portrait"
-                t.contains("panorama") -> "panorama"
-                t.contains("night")    -> "night"
-                t.contains("pro")      -> "pro"
-                else                   -> "photo"
-            }
-            val delay = AFTER_DELAY.find(t)?.groupValues?.getOrNull(1) ?: "0"
-            log("take_photo facing=$facing mode=$mode delay=$delay")
-            return listOf(ParsedIntent("take_photo",
-                mapOf("CAMERA" to facing, "MODE" to mode, "DELAY" to delay)))
+            return parsePhotoCommand(t)
         }
 
         // ── Record video ──────────────────────────────────────────────────────
         if (RECORD_VIDEO.containsMatchIn(t)) {
-            val facing   = if (t.contains("front") || t.contains("selfie")) "front" else "back"
-            val duration = DURATION_SEC.find(t)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 10
-            log("record_video facing=$facing duration=$duration")
-            return listOf(ParsedIntent("record_video",
-                mapOf("CAMERA" to facing, "DURATION" to "$duration")))
+            return parseVideoCommand(t)
         }
 
         // ── Flashlight ────────────────────────────────────────────────────────
@@ -172,6 +170,22 @@ object FastParser {
         if (BATTERY.containsMatchIn(t)) {
             log("get_battery_level")
             return listOf(ParsedIntent("get_battery_level", emptyMap()))
+        }
+
+        // ── Downloads Analysis ───────────────────────────────────────────────
+        if (ANALYZE_DOWNLOADS.containsMatchIn(t)) {
+            log("analyze_downloads")
+            return listOf(ParsedIntent("analyze_downloads", emptyMap()))
+        }
+
+        // ── Battery Saver / Power Saving ─────────────────────────────────────
+        BATTERY_SAVER.find(t)?.let { m ->
+            val state = (m.groupValues.getOrNull(1).orEmpty()
+                .ifEmpty { m.groupValues.getOrNull(2).orEmpty() })
+                .lowercase()
+            val normState = if (state in listOf("on", "enable")) "on" else "off"
+            log("toggle_battery_saver state=$normState")
+            return listOf(ParsedIntent("toggle_battery_saver", mapOf("STATE" to normState)))
         }
 
         // ── Settings Toggle ───────────────────────────────────────────────────
@@ -235,6 +249,50 @@ object FastParser {
 
         // No match → fall through to LLM
         return null
+    }
+
+    private fun parsePhotoCommand(t: String): List<ParsedIntent> {
+        val facing = when {
+            t.contains("front") || t.contains("selfie") -> "front"
+            t.contains("back") || t.contains("rear")    -> "back"
+            // "take a picture of me" → likely selfie; "take a picture" alone → back
+            t.contains(" me") || t.contains(" my ")     -> "front"
+            else                                        -> "back"
+        }
+        val mode = when {
+            t.contains("portrait") -> "portrait"
+            t.contains("panorama") -> "panorama"
+            t.contains("night")    -> "night"
+            t.contains("pro")      -> "pro"
+            else                   -> "photo"
+        }
+        val delay = AFTER_DELAY.find(t)?.groupValues?.getOrNull(1) ?: "0"
+        log("take_photo facing=$facing mode=$mode delay=$delay")
+        return listOf(ParsedIntent("take_photo",
+            mapOf("CAMERA" to facing, "MODE" to mode, "DELAY" to delay)))
+    }
+
+    private fun parseVideoCommand(t: String): List<ParsedIntent> {
+        val facing = if (t.contains("front") || t.contains("selfie")) "front" else "back"
+        val duration = DURATION_SEC.find(t)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 10
+        log("record_video facing=$facing duration=$duration")
+        return listOf(ParsedIntent("record_video",
+            mapOf("CAMERA" to facing, "DURATION" to "$duration")))
+    }
+
+    private fun looksLikePhotoCommand(t: String): Boolean {
+        val hasCameraAction = listOf("take", "click", "capture", "snap", "open camera").any { t.contains(it) }
+        val hasPhotoWord = listOf("photo", "picture", "pic", "selfie", "image", "shot").any { t.contains(it) }
+        return hasCameraAction && hasPhotoWord
+    }
+
+    private fun looksLikeVideoCommand(t: String): Boolean {
+        val hasCameraAction = listOf("record", "shoot", "capture", "open camera").any { t.contains(it) }
+        return hasCameraAction && t.contains("video")
+    }
+
+    private fun looksLikeShareOrSendCommand(t: String): Boolean {
+        return listOf("send", "share", "whatsapp", "sms", "email", "message").any { t.contains(it) }
     }
 
     private fun log(msg: String) = Log.d(TAG, "FastParser hit: $msg")
