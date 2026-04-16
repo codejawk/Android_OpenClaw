@@ -82,6 +82,9 @@ data class ParsedIntent(
                 "MSG"      -> ParsedIntent("send_whatsapp",
                     mapOf("TO" to arg(1), "MSG" to rest(2)))
 
+                "WA_MSG"   -> ParsedIntent("send_whatsapp",
+                    mapOf("TO" to arg(1), "MSG" to rest(2)))
+
                 "WA_CALL"  -> ParsedIntent("whatsapp_call",
                     mapOf("TO" to rest(1)))
 

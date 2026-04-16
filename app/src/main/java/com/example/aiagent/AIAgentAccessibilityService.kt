@@ -513,6 +513,186 @@ class AIAgentAccessibilityService : AccessibilityService() {
     /** Expose screen size for coordinate-based fallbacks in tool classes. */
     fun getScreenSizePublic(): Pair<Float, Float> = getScreenSize()
 
+    /**
+     * Types [text] into the currently-focused editable field.
+     * Used by UiActionTool's "type:" step.
+     */
+    fun typeTextInFocus(text: String): Boolean {
+        val bundle = android.os.Bundle().apply {
+            putString(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        for (root in allRoots()) {
+            val focused = root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isEditable) {
+                return focused.performAction(
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, bundle
+                )
+            }
+        }
+        // Fallback: find any editable node
+        for (root in allRoots()) {
+            val nodes = mutableListOf<android.view.accessibility.AccessibilityNodeInfo>()
+            findAllNodesRecursive(root, nodes)
+            val editable = nodes.firstOrNull { it.isEditable } ?: continue
+            return editable.performAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, bundle
+            )
+        }
+        return false
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Quick Settings panel toggle (used by airplane mode, wifi, bt, etc.)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Expands the Quick Settings panel and taps a tile by its label.
+     * Works for tiles like "Airplane mode", "Wi-Fi", "Bluetooth", "Do Not Disturb".
+     *
+     * @param tileName  Label that appears on the QS tile (case-insensitive match).
+     * @param on        Desired state — used only to compose a friendly return message.
+     */
+    fun expandQuickSettingsAndToggle(tileName: String, on: Boolean): String {
+        return try {
+            // Expand the notification shade / Quick Settings
+            performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            Thread.sleep(600)
+
+            // Pull down again to fully expand Quick Settings (two-finger swipe equivalent)
+            val (w, h) = getScreenSize()
+            swipe(w / 2f, h * 0.04f, w / 2f, h * 0.5f, 400L)
+            Thread.sleep(700)
+
+            // Try to find and click the tile
+            val clicked = findAndClickByText(tileName)
+                || findAndClickByDescription(tileName)
+                || findAndClickByText(tileName.lowercase())
+
+            // Collapse the panel
+            performGlobalAction(GLOBAL_ACTION_HOME)
+
+            if (clicked) {
+                val state = if (on) "enabled" else "disabled"
+                "✅ $tileName $state."
+            } else {
+                // Fall back: open the dedicated settings screen
+                "⚠️ Could not find '$tileName' tile. Opened Quick Settings manually."
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "expandQuickSettingsAndToggle: ${e.message}")
+            "⚠️ Could not toggle '$tileName': ${e.message}"
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Toggle a Switch near labelled text (used by BatteryTool, etc.)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Finds a Switch/ToggleButton that is visually near [labelText] in the
+     * current accessibility tree and clicks it to achieve the desired [on] state.
+     *
+     * Strategy:
+     *   1. Find a node whose text/desc contains [labelText].
+     *   2. Look for a sibling or nearby Switch/CheckBox/ToggleButton.
+     *   3. If its checked state already matches [on], skip.  Otherwise click it.
+     *
+     * Returns true if the toggle was found and acted upon.
+     */
+    fun toggleSwitchNearText(labelText: String, on: Boolean): Boolean {
+        for (root in allRoots()) {
+            val allNodes = mutableListOf<android.view.accessibility.AccessibilityNodeInfo>()
+            findAllNodesRecursive(root, allNodes)
+
+            val labels = allNodes.mapNotNull { node ->
+                val text = node.text?.toString() ?: ""
+                val desc = node.contentDescription?.toString() ?: ""
+                if (!text.contains(labelText, ignoreCase = true) &&
+                    !desc.contains(labelText, ignoreCase = true)) {
+                    return@mapNotNull null
+                }
+                val bounds = android.graphics.Rect()
+                node.getBoundsInScreen(bounds)
+                if (bounds.isEmpty) return@mapNotNull null
+                node to bounds
+            }.filter { (_, bounds) ->
+                // Ignore toolbar/title matches. In Samsung Settings the screen title
+                // "Power saving" sits near the status bar and tapping it does nothing.
+                bounds.centerY() > 180
+            }.sortedBy { (_, bounds) -> bounds.centerY() }
+
+            if (labels.isEmpty()) continue
+
+            val toggleNodes = allNodes.mapNotNull { node ->
+                val cls = node.className?.toString() ?: ""
+                val id = node.viewIdResourceName ?: ""
+                val text = node.text?.toString() ?: ""
+                val desc = node.contentDescription?.toString() ?: ""
+                val isToggle = cls.contains("Switch", ignoreCase = true) ||
+                               cls.contains("CheckBox", ignoreCase = true) ||
+                               cls.contains("ToggleButton", ignoreCase = true) ||
+                               id.contains("switch", ignoreCase = true) ||
+                               desc.equals("on", ignoreCase = true) ||
+                               desc.equals("off", ignoreCase = true) ||
+                               text.equals("on", ignoreCase = true) ||
+                               text.equals("off", ignoreCase = true)
+                if (!isToggle) return@mapNotNull null
+                val bounds = android.graphics.Rect()
+                node.getBoundsInScreen(bounds)
+                if (bounds.isEmpty) null else node to bounds
+            }
+
+            for ((labelNode, labelBounds) in labels) {
+                val rowBounds = clickableAncestorBounds(labelNode) ?: labelBounds
+                val switchNode = toggleNodes
+                    .filter { (_, bounds) ->
+                        val sameRow = Math.abs(bounds.centerY() - labelBounds.centerY()) < 260 ||
+                            rowBounds.contains(bounds.centerX(), bounds.centerY())
+                        val rightSide = bounds.centerX() >= labelBounds.centerX()
+                        sameRow && rightSide
+                    }
+                    .minByOrNull { (_, bounds) -> Math.abs(bounds.centerY() - labelBounds.centerY()) }
+                    ?.first
+
+                if (switchNode != null) {
+                    // If already in desired state, do nothing. Some OEM switches do not expose
+                    // isCheckable, so only trust isChecked when the class looks like a real toggle.
+                    if (switchNode.isCheckable && switchNode.isChecked == on) {
+                        Log.d(TAG, "toggleSwitchNearText: '$labelText' already ${if (on) "ON" else "OFF"}")
+                        return true
+                    }
+                    performClickOnNode(switchNode)
+                    Log.d(TAG, "toggleSwitchNearText: toggled '$labelText' via switch node → ${if (on) "ON" else "OFF"}")
+                    return true
+                }
+
+                // Fallback for OEM rows whose switch is not exposed as a separate node:
+                // tap the right side of the labelled row, where switches live.
+                val (screenW, _) = getScreenSize()
+                val tapX = (screenW * 0.88f).coerceAtLeast(rowBounds.right - 90f)
+                val tapY = rowBounds.centerY().toFloat()
+                Log.d(TAG, "toggleSwitchNearText: tapping right side of '$labelText' row at ($tapX, $tapY)")
+                tap(tapX, tapY)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun clickableAncestorBounds(node: android.view.accessibility.AccessibilityNodeInfo): android.graphics.Rect? {
+        var current: android.view.accessibility.AccessibilityNodeInfo? = node
+        repeat(4) {
+            val n = current ?: return@repeat
+            if (n.isClickable) {
+                val bounds = android.graphics.Rect()
+                n.getBoundsInScreen(bounds)
+                if (!bounds.isEmpty) return bounds
+            }
+            current = n.parent
+        }
+        return null
+    }
+
     fun waitForCameraReady(timeoutMs: Long = 6000) = waitForNode(
         descCandidates = listOf("Shutter", "shutter", "Take photo", "Take picture", "Capture", "촬영", "Record", "Video"),
         idCandidates   = listOf("shutter_button", "capture_button", "normal_center_button",
