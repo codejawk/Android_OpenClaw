@@ -97,6 +97,11 @@ object FastParser {
         """^(?:whatsapp|wa)\s+(?:video\s+)?call\s+(?:to\s+)?(.+)$"""
     )
 
+    // WhatsApp Call (alternate phrasing) — "video call mom on whatsapp", "call Farhan via whatsapp"
+    private val WHATSAPP_CALL_ALT = Regex(
+        """^(?:(video)\s+)?call\s+(?:to\s+)?(.+?)\s+(?:on|via|using|through)\s+whatsapp$"""
+    )
+
     // Optional "after N seconds/sec/s" delay suffix
     private val AFTER_DELAY = Regex("""after\s+(\d+)\s*(?:sec(?:ond)?s?|s\b)""")
 
@@ -235,6 +240,16 @@ object FastParser {
             val isVideo = t.contains("video")
             val intent = if (isVideo) "whatsapp_video_call" else "whatsapp_call"
             log("$intent recipient=$recipient")
+            return listOf(ParsedIntent(intent, mapOf("TO" to recipient)))
+        }
+
+        // ── WhatsApp Call (alternate phrasing) ────────────────────────────────
+        // Handles: "video call mom on whatsapp", "call Farhan via whatsapp"
+        WHATSAPP_CALL_ALT.find(t)?.let { m ->
+            val isVideo = m.groupValues[1].isNotBlank()  // "video" capture group
+            val recipient = m.groupValues[2].trim()
+            val intent = if (isVideo) "whatsapp_video_call" else "whatsapp_call"
+            log("$intent (alt) recipient=$recipient")
             return listOf(ParsedIntent(intent, mapOf("TO" to recipient)))
         }
 

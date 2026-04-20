@@ -2,11 +2,13 @@ package com.example.aiagent
 
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.profileinstaller.ProfileInstaller
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.aiagent.databinding.ActivityMainBinding
 import com.example.aiagent.tools.AndroidToolSet
@@ -17,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * MainActivity — single-screen chat UI.
@@ -41,9 +44,9 @@ class MainActivity : AppCompatActivity() {
     private var engineReady = false
 
     companion object {
-       // private const val MODEL_FILENAME = "mobile-actions_q8_ekv1024.litertlm"
-       private const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
-
+        private const val TAG = "MainActivity"
+        // private const val MODEL_FILENAME = "mobile-actions_q8_ekv1024.litertlm"
+        private const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
     }
 
     // ─────────────────────────────────────────────────────────
@@ -109,6 +112,24 @@ class MainActivity : AppCompatActivity() {
             if (result.first) {
                 toolSet = AndroidToolSet(this@MainActivity)
 
+                // ── Proactive baseline-profile installation ──────────────────────
+                // Install the ART compiled profile NOW (at startup) rather than
+                // letting the background WorkManager job fire at an unpredictable
+                // time during normal usage.  writeProfile() is idempotent — it
+                // skips re-installation if the profile is already up-to-date.
+                ProfileInstaller.writeProfile(
+                    this@MainActivity,
+                    Executors.newSingleThreadExecutor(),
+                    object : ProfileInstaller.DiagnosticsCallback {
+                        override fun onDiagnosticReceived(code: Int, data: Any?) {
+                            Log.d(TAG, "ProfileInstaller diagnostic: code=$code")
+                        }
+                        override fun onResultReceived(code: Int, data: Any?) {
+                            Log.d(TAG, "ProfileInstaller result: code=$code")
+                        }
+                    }
+                )
+
                 // Warm up the KV-cache prefix in the background so the first
                 // real user command doesn't pay the cold-start prefill cost.
                 // warmupKvPrefix() calls resetConversation() which creates the
@@ -117,6 +138,11 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     liteRtEngine.warmupKvPrefix()
                 }
+
+                // Inject the engine into AndroidToolSet so VisionSearchTool can
+                // take screenshots and run Gemma 4 vision queries for UI grounding.
+                // Must be called after warmupKvPrefix() so the engine is fully ready.
+                toolSet.setLiteRtEngine(liteRtEngine)
 
                 engineReady = true
                 updateLastMessage(
@@ -197,7 +223,13 @@ class MainActivity : AppCompatActivity() {
         val thinkingMsg = showAssistantMessage("⏳ Thinking…", isLoading = true)
         setInputEnabled(false)
 
+        val wallStart = System.currentTimeMillis()
+
         lifecycleScope.launch {
+            var processingMs = 0L   // time inside resetConversation + sendMessage
+            var inputTokens  = 0
+            var outputTokens = 0
+
             val response = withContext(Dispatchers.IO) {
                 try {
                     // ── Fresh conversation per command ──
@@ -207,20 +239,57 @@ class MainActivity : AppCompatActivity() {
                     // corrupted context and the model returns empty or repeats old actions.
                     // resetConversation() is fast — it only recreates the session object,
                     // the model weights stay loaded in memory.
+                    val processStart = System.currentTimeMillis()
                     liteRtEngine.resetConversation()
                     val dispatcher = ToolDispatcher(
                         liteRtEngine.getConversation()!!,
                         toolSet
                     )
-                    dispatcher.sendMessage(userText)
+                    // Estimate input tokens: Gemma tokenizer averages ~1 token per 4 chars
+                    // for English.  This is a rough proxy — the LiteRT-LM SDK does not
+                    // expose a token-count API, so we approximate.
+                    inputTokens = (userText.length / 4).coerceAtLeast(1)
+                    val result = dispatcher.sendMessage(userText)
+                    processingMs = System.currentTimeMillis() - processStart
+                    outputTokens = (result.length / 4).coerceAtLeast(1)
+                    result
                 } catch (e: Exception) {
                     "❌ Error: ${e.message}"
                 }
             }
-            updateMessage(thinkingMsg, "✅ $response")
+
+            val totalMs = System.currentTimeMillis() - wallStart
+            // Show metrics as a compact footer line so the user can track how
+            // prompt caching (KV prefix) and model inference latency change over time.
+            val metrics = buildMetricsLine(totalMs, processingMs, inputTokens, outputTokens)
+            updateMessage(thinkingMsg, "✅ $response\n\n$metrics")
             setInputEnabled(true)
             scrollToBottom()
         }
+    }
+
+    /**
+     * Builds a compact one-line metrics summary shown below every assistant response.
+     *
+     * Format:  ⏱ 1842ms total · 1620ms LLM+exec · ~12 in / ~8 out tokens
+     *
+     * Notes:
+     *  - "LLM+exec" = time inside resetConversation() + ToolCallingEngine + executeAll().
+     *    For background-coroutine tools (WhatsApp, camera) the actual device action
+     *    happens AFTER this, so the number reflects inference + immediate scheduling.
+     *  - Token counts are estimated as floor(chars / 4) — Gemma averages ~4 chars/token
+     *    for English.  Useful for spotting caching wins (input tokens should be tiny
+     *    because the system instruction is already in the KV-prefix).
+     */
+    private fun buildMetricsLine(
+        totalMs: Long,
+        processingMs: Long,
+        inputTokens: Int,
+        outputTokens: Int
+    ): String {
+        val totalStr = if (totalMs >= 1000) "%.1fs".format(totalMs / 1000.0) else "${totalMs}ms"
+        val procStr  = if (processingMs >= 1000) "%.1fs".format(processingMs / 1000.0) else "${processingMs}ms"
+        return "⏱ $totalStr total · $procStr LLM+exec · ~$inputTokens in / ~$outputTokens out tokens"
     }
 
     private fun clearChat() {

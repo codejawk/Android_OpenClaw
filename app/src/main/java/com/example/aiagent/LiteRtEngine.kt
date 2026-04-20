@@ -120,35 +120,32 @@ class LiteRtEngine(private val context: Context) {
     fun isReady(): Boolean = conversation != null
 
     /**
-     * Resets the conversation history while keeping the engine and model loaded.
-     *
-     * KEY CHANGE: We now pass [ToolSchema.SYSTEM_INSTRUCTION] as systemInstruction.
-     * LiteRT-LM prefills those tokens once and caches the KV state, so each user
-     * message only pays tokens for the actual command (~5-15 tokens), not the full
-     * system context (~350 tokens in the old approach).
-     *
-     * Per-command reset is still required because Gemma 4 E2B accumulates conversation
-     * history and may start referencing prior turns — for a stateless phone controller
-     * a fresh context per command is the correct behaviour.
+     * Closes the active conversation session if it exists.
+     * Must be called before starting a new session (e.g. switching from tool-calling to vision).
      */
-    suspend fun resetConversation() = withContext(Dispatchers.IO) {
-        Log.d(TAG, "Resetting conversation...")
-
+    suspend fun closeCurrentConversation() = withContext(Dispatchers.IO) {
         synchronized(this@LiteRtEngine) {
             conversation?.let {
                 try {
                     it.close()
-                    Log.d(TAG, "Closed previous conversation session")
+                    Log.d(TAG, "Closed active conversation session")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Warning during conversation close: ${e.message}")
+                    Log.w(TAG, "Error closing conversation: ${e.message}")
                 } finally {
                     conversation = null
                 }
             }
         }
+        // LiteRT-LM needs a moment to release native session resources
+        kotlinx.coroutines.delay(600)
+    }
 
-        // Give the native layer a moment to release the session.
-        kotlinx.coroutines.delay(500)
+    /**
+     * Resets the conversation history while keeping the engine and model loaded.
+     */
+    suspend fun resetConversation() = withContext(Dispatchers.IO) {
+        Log.d(TAG, "Resetting conversation...")
+        closeCurrentConversation()
 
         // ── Build conversation config with KV-cached system instruction ───────
         // systemInstruction is processed ONCE on createConversation() and its KV
@@ -207,6 +204,61 @@ class LiteRtEngine(private val context: Context) {
             Log.w(TAG, "KV warmup failed (non-critical): ${e.message}")
         }
     }
+
+    /**
+     * Creates a fresh, one-shot [Conversation] optimised for vision/grounding queries.
+     *
+     * IMPORTANT: This automatically closes any existing conversation (tool-calling session)
+     * first to avoid LiteRT-LM session conflicts.
+     *
+     * Returns null if the engine is not ready.
+     */
+    suspend fun createVisionConversation(): Conversation? = withContext(Dispatchers.IO) {
+        val e = engine ?: return@withContext null
+
+        // Ensure the tool-calling session is closed before starting vision
+        closeCurrentConversation()
+
+        try {
+            val visionSystemInstruction =
+                "You analyze Android app screenshots to find UI elements.\n" +
+                "When asked to find an element, respond ONLY with a JSON object containing " +
+                "the tap location as fractions of screen width (x) and height (y), both 0.0–1.0.\n" +
+                "Format: {\"x\":0.50,\"y\":0.28}\n" +
+                "No explanation. No markdown. Just the JSON."
+
+            val config = ConversationConfig(
+                systemInstruction    = Contents.of(visionSystemInstruction),
+                tools                = emptyList(),
+                automaticToolCalling = false,
+                samplerConfig        = SamplerConfig(
+                    topK        = 1,    // greedy — we want a single deterministic answer
+                    topP        = 1.0,
+                    temperature = 0.0
+                )
+            )
+            val conv = e.createConversation(config)
+            conversation = conv // Track it so it can be closed later
+            conv
+        } catch (ex: Exception) {
+            Log.e(TAG, "createVisionConversation failed: ${ex.message}")
+            null
+        }
+    }
+
+    /**
+     * Blocking (non-suspend) wrapper around [createVisionConversation].
+     * Safe to call from regular threads (e.g. inside VisionSearchTool which runs on IO).
+     */
+    fun createVisionConversationBlocking(): Conversation? =
+        kotlinx.coroutines.runBlocking { createVisionConversation() }
+
+    /**
+     * Blocking (non-suspend) wrapper around [resetConversation].
+     * Used by VisionSearchTool to restore the tool-calling session after a vision query.
+     */
+    fun resetConversationBlocking() =
+        kotlinx.coroutines.runBlocking { resetConversation() }
 
     /** Releases the engine and conversation, freeing GPU memory. */
     fun close() {

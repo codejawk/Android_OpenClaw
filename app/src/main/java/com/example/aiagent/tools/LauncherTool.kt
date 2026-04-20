@@ -92,6 +92,46 @@ class LauncherTool(private val context: Context) {
         }
     }
 
+    /**
+     * Opens Google Maps and starts turn-by-turn navigation to [destination].
+     *
+     * Uses the standard geo: URI with the ?q= query form so Maps handles
+     * geocoding (address, landmark, or coordinates all work).
+     * Falls back to a Google Maps web search URL if the Maps app isn't installed.
+     *
+     * Examples:
+     *   navigate_maps("Connaught Place, Delhi")
+     *   navigate_maps("nearest hospital")
+     *   navigate_maps("28.6139,77.2090")
+     */
+    fun navigate_maps(destination: String): String {
+        val dest = destination.trim()
+        if (dest.isEmpty()) return "Where should I navigate to?"
+
+        return try {
+            // geo:0,0?q=<query> opens Maps with a search and lets the user start nav
+            val uri = Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            "🗺️ Opening Maps for \"$dest\"…"
+        } catch (e: Exception) {
+            // Maps not installed — open in browser
+            Log.w(TAG, "Maps app not found, opening in browser: ${e.message}")
+            try {
+                val webUri = Uri.parse("https://www.google.com/maps/search/${Uri.encode(dest)}")
+                val webIntent = Intent(Intent.ACTION_VIEW, webUri)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(webIntent)
+                "🗺️ Opening Maps in browser for \"$dest\"…"
+            } catch (e2: Exception) {
+                "Error opening Maps: ${e2.message}"
+            }
+        }
+    }
+
     fun search_youtube(query: String): String {
         val q = query.trim()
         if (q.isEmpty()) return open_app("youtube")

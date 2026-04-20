@@ -2,8 +2,10 @@ package com.example.aiagent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -11,6 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * AIAgentAccessibilityService — provides programmatic UI interaction for the AI agent.
@@ -47,7 +52,9 @@ class AIAgentAccessibilityService : AccessibilityService() {
         )
 
         private const val SAMSUNG_CAMERA_PKG = "com.sec.android.app.camera"
-        private const val ACTION_IME_ENTER = 0x02000000
+        // AccessibilityNodeInfo.ACTION_IME_ENTER (API 30+) = 0x01000000
+        // Using the raw int so it compiles on minSdk 26 without a version guard.
+        private const val ACTION_IME_ENTER = 0x01000000
     }
 
     override fun onServiceConnected() {
@@ -415,12 +422,24 @@ class AIAgentAccessibilityService : AccessibilityService() {
     }
 
     fun tap(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
+        Log.d(TAG, "Gesture: Tapping at ($x, $y)")
+        val path = Path()
+        path.moveTo(x, y)
+        path.lineTo(x, y) // ensure path has length for stroke
         dispatchGesture(
             GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0L, 50L))
                 .build(),
-            null, null
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    super.onCompleted(gestureDescription)
+                    Log.d(TAG, "Gesture completed at ($x, $y)")
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    super.onCancelled(gestureDescription)
+                    Log.w(TAG, "Gesture cancelled at ($x, $y)")
+                }
+            }, null
         )
     }
 
@@ -476,16 +495,23 @@ class AIAgentAccessibilityService : AccessibilityService() {
      * Critical fix for Blinkit/Zepto: waitForNode found the 'Search' node but then
      * findProductSearchTrigger couldn't find it again. By holding the reference we
      * click the node immediately without a second search.
+     *
+     * [textCandidates] searches via [AccessibilityNodeInfo.findAccessibilityNodeInfosByText],
+     * which matches BOTH node text AND contentDescription.  This is essential for
+     * React-Native apps (Zepto, Blinkit) whose search bar is a TextView with visible
+     * placeholder text but no separate contentDescription.
      */
     fun waitForNodeRef(
         descCandidates: List<String> = emptyList(),
         idCandidates: List<String> = emptyList(),
+        textCandidates: List<String> = emptyList(),
         timeoutMs: Long = 8000,
         pollMs: Long = 200
     ): AccessibilityNodeInfo? {
-        Log.d(TAG, "waitForNodeRef: timeout=$timeoutMs, descs=$descCandidates, ids=$idCandidates")
+        Log.d(TAG, "waitForNodeRef: timeout=$timeoutMs, descs=$descCandidates, ids=$idCandidates, texts=$textCandidates")
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            // 1. contentDescription search
             for (desc in descCandidates) {
                 for (root in allRoots()) {
                     val node = findNodeByDescription(root, desc)
@@ -495,6 +521,7 @@ class AIAgentAccessibilityService : AccessibilityService() {
                     }
                 }
             }
+            // 2. viewId search
             for (id in idCandidates) {
                 for (root in allRoots()) {
                     val node = findNodeByViewId(root, id)
@@ -504,14 +531,138 @@ class AIAgentAccessibilityService : AccessibilityService() {
                     }
                 }
             }
+            // 3. text search — catches React-Native nodes whose text IS the placeholder
+            for (text in textCandidates) {
+                for (root in allRoots()) {
+                    val nodes = root.findAccessibilityNodeInfosByText(text)
+                    if (!nodes.isNullOrEmpty()) {
+                        // Skip EditText nodes (those are already-open input fields)
+                        val match = nodes.firstOrNull { n ->
+                            n.isVisibleToUser &&
+                            n.className?.toString()?.contains("EditText", ignoreCase = true) != true
+                        }
+                        if (match != null) {
+                            Log.d(TAG, "waitForNodeRef: Found by text '$text'")
+                            return match
+                        }
+                    }
+                }
+            }
             Thread.sleep(pollMs)
         }
         Log.w(TAG, "waitForNodeRef: TIMEOUT after ${timeoutMs}ms — node not found")
         return null
     }
 
+    /**
+     * Waits up to [timeoutMs] for any editable (search input) field to appear in
+     * the accessibility tree, then returns it.  Used after clicking a search trigger
+     * in apps that open a separate search activity (Zepto, Blinkit, Amazon).
+     */
+    fun waitForEditableSearchField(pkg: String? = null, timeoutMs: Long = 4000): AccessibilityNodeInfo? {
+        Log.d(TAG, "waitForEditableSearchField: pkg=$pkg timeout=$timeoutMs")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val field = findProductSearchEditField(pkg)
+            if (field != null) {
+                Log.d(TAG, "waitForEditableSearchField: found editable field")
+                return field
+            }
+            Thread.sleep(300)
+        }
+        Log.w(TAG, "waitForEditableSearchField: timed out")
+        return null
+    }
+
     /** Expose screen size for coordinate-based fallbacks in tool classes. */
     fun getScreenSizePublic(): Pair<Float, Float> = getScreenSize()
+
+    /** Expose all window roots so tool classes can scan the accessibility tree. */
+    fun allRootsPublic(): List<AccessibilityNodeInfo> = allRoots()
+
+    /** Expose node-by-description search for tool classes. */
+    fun findNodeByDescriptionPublic(root: AccessibilityNodeInfo, desc: String): AccessibilityNodeInfo? =
+        findNodeByDescription(root, desc)
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Screenshot capture (API 30+ / Android 11+)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Synchronously captures the current screen as a [Bitmap].
+     *
+     * Uses the AccessibilityService's built-in takeScreenshot() (API 30+).
+     * Blocks the calling thread for up to [timeoutMs] ms waiting for the capture.
+     *
+     * Returns null on API < 30, if capture fails, or if permission is not granted.
+     * Callers should always handle null gracefully by falling back to non-vision logic.
+     *
+     * The returned bitmap is a scaled-down software copy (max [maxWidthPx] wide)
+     * suitable for sending directly to the vision LLM without extra memory overhead.
+     */
+    fun captureScreenshotSync(
+        maxWidthPx: Int = 768,
+        timeoutMs: Long = 4000
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Log.w(TAG, "captureScreenshotSync: requires Android 11+ (API 30)")
+            return null
+        }
+
+        val latch   = CountDownLatch(1)
+        var result: Bitmap? = null
+
+        // canTakeScreenshot capability must be declared in accessibility_service_config.xml.
+        // If it was forgotten or the user hasn't re-enabled the service, catch gracefully.
+        try { takeScreenshot(
+            /* displayId = */ android.view.Display.DEFAULT_DISPLAY,
+            /* executor  = */ Executors.newSingleThreadExecutor(),
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshotResult: ScreenshotResult) {
+                    try {
+                        // Convert hardware buffer → software Bitmap so we can read pixels
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(
+                            screenshotResult.hardwareBuffer,
+                            screenshotResult.colorSpace
+                        ) ?: run { latch.countDown(); return }
+
+                        // Scale down to reduce memory and LLM input token count
+                        val scale = maxWidthPx.toFloat() / hwBitmap.width.coerceAtLeast(1)
+                        result = if (scale < 1f) {
+                            val scaledW = (hwBitmap.width  * scale).toInt()
+                            val scaledH = (hwBitmap.height * scale).toInt()
+                            Bitmap.createScaledBitmap(hwBitmap, scaledW, scaledH, true)
+                                  .copy(Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        }
+                        hwBitmap.recycle()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Screenshot processing failed: ${e.message}")
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                override fun onFailure(errorCode: Int) {
+                    Log.e(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                    latch.countDown()
+                }
+            }
+        ) } catch (se: SecurityException) {
+            // canTakeScreenshot not declared in service config XML, or service was
+            // enabled before the capability was added.  User must disable + re-enable
+            // the accessibility service once to pick up the new capability.
+            Log.e(TAG, "captureScreenshotSync: SecurityException — re-enable the accessibility service in Settings. ${se.message}")
+            return null
+        } catch (e: Exception) {
+            Log.e(TAG, "captureScreenshotSync: unexpected error: ${e.message}")
+            return null
+        }
+
+        val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!completed) Log.w(TAG, "captureScreenshotSync: timed out after ${timeoutMs}ms")
+        return result
+    }
 
     /**
      * Types [text] into the currently-focused editable field.
@@ -754,12 +905,34 @@ class AIAgentAccessibilityService : AccessibilityService() {
      */
     fun typeInFoundSearchField(query: String, pkg: String? = null): Boolean {
         Log.d(TAG, "typeInFoundSearchField: query='$query' pkg=$pkg")
+
+        // Primary: look for a proper EditText or React Native input
         val editNode = findProductSearchEditField(pkg)
         if (editNode != null) {
             Log.d(TAG, "typeInFoundSearchField: found edit field, typing")
             return typeInSearchField(editNode, query)
         }
-        Log.w(TAG, "typeInFoundSearchField: no editable field found")
+
+        // Zepto / Blinkit fallback: try typing into whatever node currently has
+        // input focus — after tapping the search trigger, the search input should
+        // have grabbed focus even if it doesn't appear as "editable" in the tree.
+        Log.w(TAG, "typeInFoundSearchField: no editable field — trying focused node")
+        val typed = typeTextInFocus(query)
+        if (typed) {
+            Thread.sleep(1500)  // wait for suggestions to appear
+            // 1. Try clicking the first suggestion by text
+            if (clickFirstSuggestion(query)) return true
+            // 2. Try clicking by position (below the search bar — top ~25% of screen)
+            val (w, h) = getScreenSize()
+            if (clickFirstSuggestionByPosition((h * 0.22f).toInt())) return true
+            // 3. Try submit button or keyboard enter key
+            if (!clickSearchSubmitButton()) {
+                tap(w * 0.92f, h * 0.90f)
+            }
+            return true
+        }
+
+        Log.w(TAG, "typeInFoundSearchField: no field found at all")
         return false
     }
 
@@ -946,28 +1119,62 @@ class AIAgentAccessibilityService : AccessibilityService() {
             val nodes = mutableListOf<AccessibilityNodeInfo>()
             findAllNodesRecursive(root, nodes)
 
-            val editables = nodes.filter {
-                (it.isEditable || it.className?.toString()?.contains("EditText") == true)
-                && !isLocationNode(it)
+            // ── Tier 1: proper EditText nodes ───────────────────────────────────
+            val editables = nodes.filter { node ->
+                val cls = node.className?.toString() ?: ""
+                (node.isEditable || cls.contains("EditText", ignoreCase = true))
+                && !isLocationNode(node)
             }
 
-            // Prefer fields whose hint/id explicitly says "search"
-            editables.firstOrNull {
-                val hint = it.hintText?.toString()?.lowercase() ?: ""
-                val id   = it.viewIdResourceName?.lowercase() ?: ""
-                hint.contains("search") || id.contains("search")
+            // Prefer fields whose hint/id/text says "search"
+            editables.firstOrNull { node ->
+                val hint = node.hintText?.toString()?.lowercase() ?: ""
+                val id   = node.viewIdResourceName?.lowercase() ?: ""
+                val txt  = node.text?.toString()?.lowercase() ?: ""
+                hint.contains("search") || id.contains("search") || txt.contains("search")
             }?.let { return it }
 
-            // Fallback: first editable that is not location-related
             editables.firstOrNull()?.let { return it }
+
+            // ── Tier 2: React Native inputs (isEditable=false, but ACTION_SET_TEXT works) ─
+            // React Native wraps its TextInput in a native view that doesn't set
+            // isEditable=true in the accessibility tree, but does support
+            // ACTION_SET_TEXT.  Identify these by:
+            //   • the view is focusable and currently focused (user just tapped it)
+            //   • OR its viewId / hint / text contains "search"
+            //   • AND it is NOT a location node
+            val rnCandidates = nodes.filter { node ->
+                !isLocationNode(node) &&
+                node.isVisibleToUser &&
+                (node.isFocusable || node.isFocused)
+            }
+
+            // Highest-priority RN: currently focused (user just tapped the search trigger)
+            rnCandidates.firstOrNull { it.isFocused }?.let { node ->
+                Log.d(TAG, "findProductSearchEditField: RN focused node ${node.viewIdResourceName}")
+                return node
+            }
+
+            // Next: RN node whose id/hint/text contains "search"
+            rnCandidates.firstOrNull { node ->
+                val hint = node.hintText?.toString()?.lowercase() ?: ""
+                val id   = node.viewIdResourceName?.lowercase() ?: ""
+                val txt  = node.text?.toString()?.lowercase() ?: ""
+                hint.contains("search") || id.contains("search") || txt.contains("search")
+            }?.let { node ->
+                Log.d(TAG, "findProductSearchEditField: RN search-hint node ${node.viewIdResourceName}")
+                return node
+            }
         }
         return null
     }
 
     private fun typeInSearchField(node: AccessibilityNodeInfo, text: String): Boolean {
+        // Click first to ensure focus — essential for React Native inputs (Zepto/Blinkit)
+        // which won't accept ACTION_SET_TEXT unless they're focused.
         node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        Thread.sleep(300)
-        
+        Thread.sleep(400)
+
         val clearArgs = android.os.Bundle().apply {
             putString(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
         }
@@ -977,32 +1184,104 @@ class AIAgentAccessibilityService : AccessibilityService() {
         val args = android.os.Bundle().apply {
             putString(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        
-        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            Thread.sleep(1000) // Wait for suggestions
-            
-            // Try to submit
-            // 1. IME Search Action (The most "code-based" way)
-            val processed = node.performAction(ACTION_IME_ENTER)
-            
-            if (processed) {
-                Log.d(TAG, "Search submitted via IME action")
-                return true
-            }
 
-            // 2. Click Search Suggestion (Very reliable for Zepto/Blinkit)
-            if (clickFirstSuggestion(text)) return true
+        val textSet = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!textSet) {
+            // ACTION_SET_TEXT failed — try typeTextInFocus as a last resort for RN inputs
+            Log.w(TAG, "typeInSearchField: ACTION_SET_TEXT failed, trying typeTextInFocus")
+            typeTextInFocus(text)
+        }
 
-            // 3. Precise Keyboard Tap (The hardware fallback)
-            val (w, h) = getScreenSize()
-            // Tapping exactly where the 'Search' button is on most Android keyboards (bottom right)
-            tap(w * 0.92f, h * 0.90f) 
-            Thread.sleep(150)
-            tap(w * 0.92f, h * 0.85f)
-            
+        Thread.sleep(1500) // wait for suggestions to populate
+
+        // ── Submit the search ────────────────────────────────────────────────────
+        // Try multiple strategies in order of reliability:
+
+        // 1. On-screen search suggestion that matches the typed query
+        //    (preferred for Zepto/Blinkit — tapping a suggestion loads results faster)
+        if (clickFirstSuggestion(text)) {
+            Log.d(TAG, "typeInSearchField: submitted via first suggestion (text match)")
             return true
         }
-        return false
+
+        // 2. Position-based: tap the topmost clickable row below the search field.
+        //    Zepto/Blinkit use React Native views that may have empty text/desc but
+        //    appear visually as suggestion rows below the input.
+        val nodeRect = Rect()
+        node.getBoundsInScreen(nodeRect)
+        if (clickFirstSuggestionByPosition(nodeRect.bottom)) {
+            Log.d(TAG, "typeInSearchField: submitted via position-based suggestion tap")
+            return true
+        }
+
+        // 3. IME Enter (works on standard EditText; submits to search results)
+        if (node.performAction(ACTION_IME_ENTER)) {
+            Log.d(TAG, "typeInSearchField: submitted via ACTION_IME_ENTER")
+            return true
+        }
+
+        // 4. On-screen "Search" button (common in Zepto/Blinkit after typing)
+        if (clickSearchSubmitButton()) {
+            Log.d(TAG, "typeInSearchField: submitted via search button")
+            return true
+        }
+
+        // 5. Keyboard bottom-right tap — covers "Search" / "Go" IME key
+        val (w, h) = getScreenSize()
+        tap(w * 0.92f, h * 0.90f)
+        Thread.sleep(150)
+        tap(w * 0.92f, h * 0.85f)
+
+        return true
+    }
+
+    /**
+     * Taps the first visible suggestion row below [searchBarBottom].
+     *
+     * Zepto and Blinkit are React Native apps whose suggestion rows often have
+     * empty text and contentDescription — accessibility text search misses them.
+     * Instead, we collect ALL clickable nodes below the search field and tap the
+     * topmost one, which is always the first suggestion.
+     *
+     * Returns true if a suitable node was found and tapped.
+     */
+    private fun clickFirstSuggestionByPosition(searchBarBottom: Int): Boolean {
+        val (w, h) = getScreenSize()
+        // Must be below the search bar and above the bottom nav (85% of screen)
+        val minY = maxOf(searchBarBottom, (h * 0.20f).toInt())
+        val maxY = (h * 0.85f).toInt()
+
+        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        for (root in allRoots()) {
+            collectClickableNodes(root).forEach { node ->
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                // Must span at least 40% of screen width (a proper row, not an icon)
+                if (rect.top >= minY && rect.bottom <= maxY
+                    && rect.width() > w * 0.40f && !rect.isEmpty) {
+                    candidates.add(node)
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            Log.d(TAG, "clickFirstSuggestionByPosition: no candidates below y=$searchBarBottom")
+            return false
+        }
+
+        // Sort by Y (top-most = first suggestion)
+        val best = candidates.minByOrNull { node ->
+            val r = Rect(); node.getBoundsInScreen(r); r.top
+        } ?: return false
+
+        val rect = Rect()
+        best.getBoundsInScreen(rect)
+        Log.d(TAG, "clickFirstSuggestionByPosition: tapping topmost row at y=${rect.top}..${rect.bottom}")
+        return performClickOnNode(best)
+    }
+
+    fun findAllNodesRecursivePublic(node: AccessibilityNodeInfo?, result: MutableList<AccessibilityNodeInfo>) {
+        findAllNodesRecursive(node, result)
     }
 
     private fun findAllNodesRecursive(node: AccessibilityNodeInfo?, result: MutableList<AccessibilityNodeInfo>) {
@@ -1201,25 +1480,56 @@ class AIAgentAccessibilityService : AccessibilityService() {
 
     fun clickWhatsAppCallButton(isVideo: Boolean): Boolean {
         Log.d(TAG, "clickWhatsAppCallButton: isVideo=$isVideo")
-        val descriptions = if (isVideo)
-            listOf("Video call", "video call", "Video", "مكالمة فيديو", "वीडियो कॉल")
-        else
-            listOf("Voice call", "voice call", "Call", "Audio call", "مكالمة صوتية", "वॉइस कॉल")
-        
-        for (desc in descriptions) {
-            if (findAndClickByDescription(desc)) return true
-        }
 
-        // WhatsApp View IDs
+        // WhatsApp View IDs (most reliable when present)
         val ids = if (isVideo)
             listOf("video_call", "video_call_btn", "btn_video_call", "videocall_btn", "com.whatsapp:id/video_call_btn")
         else
             listOf("voice_call", "voice_call_btn", "btn_voice_call", "audiocall_btn", "com.whatsapp:id/voice_call_btn")
-        
         for (id in ids) {
-            if (clickNodeByViewId(id)) return true
+            if (clickNodeByViewId(id)) { Log.d(TAG, "clickWhatsAppCallButton: clicked via ID"); return true }
         }
-        return false
+
+        // Accessibility description — try specific labels first to avoid matching the bottom "Calls" tab
+        val descriptions = if (isVideo)
+            listOf("Video call", "video call", "Start video call", "مكالمة فيديو", "वीडियो कॉल")
+        else
+            listOf("Voice call", "voice call", "Start voice call", "Audio call", "مكالمة صوتية", "वॉइस कॉल")
+        for (desc in descriptions) {
+            // Only click the node if its center Y is in the toolbar region (y > 80dp = ~240px at 3x)
+            // This avoids accidentally tapping the bottom nav "Calls" tab or a status-bar element.
+            val (_, h) = getScreenSize()
+            val toolbarMinY = h * 0.07f   // ~168px  – below status bar
+            val toolbarMaxY = h * 0.15f   // ~360px  – below the action bar
+
+            for (root in allRoots()) {
+                val node = findNodeByDescription(root, desc) ?: continue
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                val cy = rect.centerY().toFloat()
+                Log.d(TAG, "clickWhatsAppCallButton: '$desc' bounds=$rect cy=$cy toolbarRange=[$toolbarMinY,$toolbarMaxY]")
+                if (cy in toolbarMinY..toolbarMaxY) {
+                    // Node is in the toolbar — prefer tapping directly at its center
+                    if (!rect.isEmpty) {
+                        Log.d(TAG, "clickWhatsAppCallButton: tapping call button at (${rect.centerX()}, ${rect.centerY()})")
+                        tap(rect.centerX().toFloat(), rect.centerY().toFloat())
+                        return true
+                    }
+                }
+            }
+        }
+
+        // Coordinate fallback: WhatsApp chat action bar
+        //   Status bar  ≈ 88 px  (device-reported via window insets)
+        //   Toolbar h   ≈ 176 px (56dp × 3.0 density)   → center Y ≈ 88 + 88 = 176 px → ~7.3%
+        //   Voice-call icon is 2nd-from-right; video-call is 3rd-from-right.
+        //   On 1080 px wide: voice ≈ x=890 (82%), video ≈ x=810 (75%)
+        val (w, h) = getScreenSize()
+        val cy = h * 0.073f   // ≈176 px on 2400-high screen
+        val cx = if (isVideo) w * 0.75f else w * 0.82f
+        Log.w(TAG, "clickWhatsAppCallButton: coordinate fallback → tapping ($cx, $cy)")
+        tap(cx, cy)
+        return true
     }
 
     fun clickWhatsAppSend(): Boolean {
@@ -1402,16 +1712,12 @@ class AIAgentAccessibilityService : AccessibilityService() {
 
     private fun getScreenSize(): Pair<Float, Float> {
         return try {
-            val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                val bounds = wm.currentWindowMetrics.bounds
-                Pair(bounds.width().toFloat(), bounds.height().toFloat())
-            } else {
-                val display = wm.defaultDisplay
-                val metrics = android.util.DisplayMetrics()
-                display.getRealMetrics(metrics)
-                Pair(metrics.widthPixels.toFloat(), metrics.heightPixels.toFloat())
-            }
-        } catch (_: Exception) { Pair(1080f, 2400f) }
+            val dm = resources.displayMetrics
+            Log.d(TAG, "getScreenSize: ${dm.widthPixels}x${dm.heightPixels}")
+            Pair(dm.widthPixels.toFloat(), dm.heightPixels.toFloat())
+        } catch (e: Exception) {
+            Log.e(TAG, "getScreenSize failed", e)
+            Pair(1080f, 2400f)
+        }
     }
 }

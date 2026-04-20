@@ -42,6 +42,9 @@ object ToolSchema {
         "wa_video(to) " +
         "sms(to,text) " +
         "email(to,sub,body) " +
+        "gmail_inbox() " +          // open Gmail and tap the first/latest email
+        "recent_calls(n:5) " +      // show last N calls from call log
+        "read_sms(from,n:5) " +     // read last N SMS from contact or inbox
         // ── Contacts ────────────────────────────────────────────────────────
         "add_contact(name,phone) " +
         "del_contact(name) " +
@@ -49,8 +52,9 @@ object ToolSchema {
         // face and mode are REQUIRED — always include them with their default values
         "photo(face:\"back\",mode:\"photo\") " +
         "video(face:\"back\",secs:10) " +
-        // ── Alarms / flashlight ─────────────────────────────────────────────
+        // ── Alarms / timer / flashlight ─────────────────────────────────────
         "alarm(hh:07,mm:00) " +
+        "timer(mins:5,label:\"\") " +
         "flash(on:true|false) " +
         // ── Connectivity ────────────────────────────────────────────────────
         "wifi(on:true|false) " +
@@ -89,7 +93,12 @@ object ToolSchema {
         "list_apps() " +
         // ── Open-ended UI automation ─────────────────────────────────────────
         "ui_steps(steps) " +
-        "nav_settings(target)"
+        "nav_settings(target) " +
+        // ── Maps ────────────────────────────────────────────────────────────
+        "maps(to) " +
+        // ── Collage widget ───────────────────────────────────────────────────
+        // year=0 → all time; month=0 → entire year; n=9 default
+        "collage(year:0,month:0,n:9)"
 
     /**
      * Ultra-compact system instruction (~180 tokens), loaded once into KV-cache.
@@ -129,7 +138,20 @@ object ToolSchema {
         append("  'take photo from front camera' → {\"tool\":\"photo\",\"args\":{\"face\":\"front\",\"mode\":\"photo\"}}\n")
         append("  'take a photo' → {\"tool\":\"photo\",\"args\":{\"face\":\"back\",\"mode\":\"photo\"}}\n")
         append("  'record 10 sec video' → {\"tool\":\"video\",\"args\":{\"face\":\"back\",\"secs\":10}}\n")
+        append("  'whatsapp call Gori new' → {\"tool\":\"wa_call\",\"args\":{\"to\":\"Gori new\"}}\n")
+        append("  'whatsapp video call Farhan' → {\"tool\":\"wa_video\",\"args\":{\"to\":\"Farhan\"}}\n")
+        append("  'video call mom on whatsapp' → {\"tool\":\"wa_video\",\"args\":{\"to\":\"mom\"}}\n")
+        append("  'open Gmail and read first email' → {\"tool\":\"gmail_inbox\",\"args\":{}}\n")
         append("For check/analyze/scan downloads use analyze_downloads. Never use delete_old_downloads unless user explicitly says delete.\n")
+        append("  'set timer 5 minutes' → {\"tool\":\"timer\",\"args\":{\"mins\":5,\"label\":\"\"}}\n")
+        append("  'navigate to Connaught Place' → {\"tool\":\"maps\",\"args\":{\"to\":\"Connaught Place\"}}\n")
+        append("  'show recent calls' → {\"tool\":\"recent_calls\",\"args\":{\"n\":5}}\n")
+        append("  'read sms from Mom' → {\"tool\":\"read_sms\",\"args\":{\"from\":\"Mom\",\"n\":5}}\n")
+        append("COLLAGE RULES: collage puts random photos on home screen widget. year/month are integers.\n")
+        append("  'random collage' → {\"tool\":\"collage\",\"args\":{\"year\":0,\"month\":0,\"n\":9}}\n")
+        append("  'collage from 2025' → {\"tool\":\"collage\",\"args\":{\"year\":2025,\"month\":0,\"n\":9}}\n")
+        append("  'collage from June 2024' → {\"tool\":\"collage\",\"args\":{\"year\":2024,\"month\":6,\"n\":9}}\n")
+        append("  'make a collage of my photos from December 2023' → {\"tool\":\"collage\",\"args\":{\"year\":2023,\"month\":12,\"n\":9}}\n")
         append("For volume/brightness use integer 0-100. For on/off flags use true/false strings.\n")
         append("TOOLS: ")
         append(TOOL_SIGNATURES)
@@ -151,14 +173,18 @@ object ToolSchema {
         "wa_video"         to "whatsapp_video_call",
         "sms"              to "send_sms",
         "email"            to "send_email",
+        "gmail_inbox"      to "open_gmail_inbox",
+        "recent_calls"     to "get_recent_calls",
+        "read_sms"         to "read_sms",
         // Contacts
         "add_contact"      to "add_contact",
         "del_contact"      to "delete_contact",
         // Camera
         "photo"            to "take_photo",
         "video"            to "record_video",
-        // Alarm / flash
+        // Alarm / timer / flash
         "alarm"            to "set_alarm",
+        "timer"            to "set_timer",
         "flash"            to "flashlight",
         // Connectivity
         "wifi"             to "toggle_wifi",
@@ -198,6 +224,8 @@ object ToolSchema {
         // Open-ended UI
         "ui_steps"         to "execute_ui_steps",
         "nav_settings"     to "navigate_settings",
+        "maps"             to "navigate_maps",
+        "collage"          to "make_collage",
     )
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -223,6 +251,11 @@ object ToolSchema {
         "n"      to "N",
         "steps"  to "STEPS",
         "target" to "TARGET",
+        "mins"   to "MINS",
+        "label"  to "LABEL",
+        "from"   to "FROM",
+        "year"   to "YEAR",
+        "month"  to "MONTH",
     )
 
     // ─────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Collage widget layout.
+
+    Structure:
+      ┌─────────────────────────────────────┐
+      │                                     │
+      │           [collage photo]           │
+      │                                     │
+      │                                     │
+      │─────────────────────────────────────│
+      │  📸 June 2024 · 9 photos    [↻]    │  ← bottom bar with label + refresh
+      └─────────────────────────────────────┘
+
+    Note: RemoteViews only supports a limited subset of Views and attributes.
+    Gradients on Views are not supported — we fake the bottom overlay with a
+    semi-transparent FrameLayout background.
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="0dp"
+    android:background="@android:color/black">
+
+    <!-- Main collage image — fills the entire widget -->
+    <ImageView
+        android:id="@+id/collage_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="centerCrop"
+        android:contentDescription="Photo collage" />
+
+    <!-- Bottom info bar: semi-transparent dark strip -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:orientation="horizontal"
+        android:background="#CC000000"
+        android:padding="6dp"
+        android:gravity="center_vertical">
+
+        <!-- Label: "📸 June 2024 · 9 photos" -->
+        <TextView
+            android:id="@+id/collage_label"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="📸 Tap ↻ to generate collage"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <!-- Refresh button — tapping it re-runs the last collage command -->
+        <ImageView
+            android:id="@+id/refresh_btn"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginStart="6dp"
+            android:src="@android:drawable/ic_popup_sync"
+            android:contentDescription="Refresh collage"
+            android:padding="2dp"
+            android:alpha="0.85" />
+
+    </LinearLayout>
+
+</FrameLayout>

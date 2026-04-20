@@ -16,9 +16,11 @@
 
     <!-- Calls -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
 
     <!-- SMS -->
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <!-- Flashlight -->
     <uses-permission android:name="android.permission.FLASHLIGHT" />
@@ -101,6 +103,37 @@
         <activity
             android:name=".PermissionOnboardingActivity"
             android:exported="false" />
+
+        <!-- ══ Collage home-screen widget ══ -->
+
+        <!--
+            AppWidgetProvider receives the APPWIDGET_UPDATE broadcast and the
+            custom COLLAGE_REFRESH broadcast from the widget's Refresh button.
+        -->
+        <receiver
+            android:name=".widget.CollageWidgetProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.aiagent.COLLAGE_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/collage_widget_info" />
+        </receiver>
+
+        <!--
+            CollageContentProvider serves the saved collage JPEG to the launcher
+            process so the widget ImageView can display it without hitting the
+            Binder 1-MB IPC limit.
+            exported=true is intentional — the launcher (a different process)
+            must be able to open the file URI this provider exposes.
+        -->
+        <provider
+            android:name=".widget.CollageContentProvider"
+            android:authorities="com.example.aiagent.collage_provider"
+            android:exported="true"
+            android:readPermission="" />
 
         <service
             android:name=".AIAgentAccessibilityService"

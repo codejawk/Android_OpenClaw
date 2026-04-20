@@ -1,6 +1,8 @@
 package com.example.aiagent.tools
 
 import android.content.Context
+import com.example.aiagent.LiteRtEngine
+import kotlinx.coroutines.runBlocking
 
 /**
  * AndroidToolSet — facade that aggregates all modularised tool classes.
@@ -8,6 +10,9 @@ import android.content.Context
  * Every public method here maps directly to an intent handled by ToolDispatcher.
  * Adding a new capability: implement it in the appropriate tool class, then
  * expose it here with a single delegation line.
+ *
+ * Call [setLiteRtEngine] after the LLM finishes initializing so VisionSearchTool
+ * can use Gemma 4's vision capabilities for UI grounding.
  */
 class AndroidToolSet(private val context: Context) {
 
@@ -18,6 +23,16 @@ class AndroidToolSet(private val context: Context) {
     private val communicationTool = CommunicationTool(context)
     private val alarmTool       = AlarmTool(context)
     private val searchTool      = SearchTool(context, launcherTool)
+
+    /**
+     * Injects the LiteRtEngine so VisionSearchTool can take screenshots and
+     * run Gemma 4 vision queries for UI element grounding.
+     * Must be called after LiteRtEngine.initialize() completes.
+     */
+    fun setLiteRtEngine(engine: LiteRtEngine) {
+        searchTool.liteRtEngine = engine
+        communicationTool.liteRtEngine = engine
+    }
     private val phoneTool       = PhoneTool(context)
     private val storageTool     = StorageTool(context)
     private val batteryTool     = BatteryTool(context)
@@ -50,14 +65,19 @@ class AndroidToolSet(private val context: Context) {
     fun whatsapp_call(recipient: String)                   = communicationTool.whatsapp_call(recipient, isVideo = false)
     fun whatsapp_video_call(recipient: String)             = communicationTool.whatsapp_call(recipient, isVideo = true)
     fun send_email(to: String, subject: String, body: String) = communicationTool.send_email(to, subject, body)
+    fun open_gmail_inbox(tapFirst: Boolean = true) = communicationTool.open_gmail_inbox(tapFirst)
+    fun get_recent_calls(n: Int = 5)               = communicationTool.recent_calls(n)
+    fun read_sms(from: String = "", count: Int = 5) = communicationTool.read_sms(from, count)
 
-    // ── Alarm ─────────────────────────────────────────────────────────────────
+    // ── Alarm & Timer ─────────────────────────────────────────────────────────
     fun set_alarm(hour: Int, minute: Int, label: String = "") = alarmTool.set_alarm(hour, minute, label)
+    fun set_timer(minutes: Int, label: String = "")           = alarmTool.set_timer(minutes, label = label)
 
     // ── App Launcher & Search ─────────────────────────────────────────────────
     fun open_app(appName: String)              = launcherTool.open_app(appName)
     fun search_youtube(query: String)          = launcherTool.search_youtube(query)
     fun app_search(appName: String, query: String) = searchTool.app_search(appName, query)
+    fun navigate_maps(destination: String)     = launcherTool.navigate_maps(destination)
 
     // ── PhoneTool — display, sound, DND, airplane ─────────────────────────────
     fun set_volume(level: Int)              = phoneTool.set_volume(level)
@@ -93,4 +113,18 @@ class AndroidToolSet(private val context: Context) {
     // ── UiActionTool — open-ended automation ─────────────────────────────────
     fun execute_ui_steps(steps: String)        = uiActionTool.execute_ui_steps(steps)
     fun navigate_settings(target: String)      = uiActionTool.navigate_settings(target)
+
+    // ── CollageTool — home-screen photo collage widget ────────────────────────
+    private val collageTool = CollageTool(context)
+
+    /**
+     * Builds a photo collage and pushes it to the home-screen widget.
+     * CollageTool.makeCollage() is a suspend function; we wrap it in runBlocking
+     * here because executeIntent() in ToolDispatcher is already called from a
+     * suspend context (via executeAll), but AndroidToolSet methods are plain funs.
+     * The coroutine dispatcher inside CollageTool uses Dispatchers.IO so this
+     * does NOT block the main thread.
+     */
+    fun make_collage(year: Int = 0, month: Int = 0, count: Int = 9): String =
+        runBlocking { collageTool.makeCollage(year, month, count) }
 }

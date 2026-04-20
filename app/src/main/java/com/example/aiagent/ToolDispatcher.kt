@@ -183,10 +183,48 @@ class ToolDispatcher(
             "send_email", "email" ->
                 toolSet.send_email(intent.get("TO"), intent.get("SUBJECT"), intent.get("BODY"))
 
+            "open_gmail_inbox", "gmail_inbox", "read_gmail", "open_inbox" ->
+                toolSet.open_gmail_inbox(tapFirst = true)
+
             // ── Alarm ────────────────────────────────────────────────────────
             "set_alarm", "alarm" -> {
                 val (h, m) = parseHHMM(intent.get("TIME"))
                 toolSet.set_alarm(h, m)
+            }
+
+            // ── Timer ─────────────────────────────────────────────────────────
+            "set_timer", "timer", "countdown" -> {
+                val mins  = intent.get("MINS").toIntOrNull()
+                    ?: intent.get("N").toIntOrNull()
+                    ?: intent.get("DURATION").toIntOrNull()
+                    ?: 5
+                val label = intent.get("LABEL").ifBlank { "" }
+                toolSet.set_timer(mins, label)
+            }
+
+            // ── Maps navigation ───────────────────────────────────────────────
+            "navigate_maps", "maps", "directions", "navigate" ->
+                toolSet.navigate_maps(intent.get("TO"))
+
+            // ── Call log ──────────────────────────────────────────────────────
+            "get_recent_calls", "recent_calls", "call_log", "call_history" -> {
+                val n = intent.get("N").toIntOrNull() ?: 5
+                toolSet.get_recent_calls(n)
+            }
+
+            // ── Read SMS ──────────────────────────────────────────────────────
+            "read_sms", "sms_inbox", "check_sms", "read_messages" -> {
+                val from  = intent.get("FROM").ifBlank { intent.get("TO") }
+                val count = intent.get("N").toIntOrNull() ?: 5
+                toolSet.read_sms(from, count)
+            }
+
+            // ── Photo collage widget ──────────────────────────────────────────
+            "make_collage", "collage", "photo_collage", "random_collage" -> {
+                val year  = intent.get("YEAR").toIntOrNull()  ?: 0
+                val month = intent.get("MONTH").toIntOrNull() ?: 0
+                val n     = intent.get("N").toIntOrNull()     ?: 9
+                toolSet.make_collage(year, month, n)
             }
 
             // ── Camera — photo ────────────────────────────────────────────────
